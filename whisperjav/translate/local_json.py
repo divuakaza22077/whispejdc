@@ -185,9 +185,12 @@ def _clean_translation_text(value: object) -> str:
         raise LocalJsonTranslationError("A translation text value was not a string")
     text = value.replace("\r\n", "\n").replace("\r", "\n")
     # Parser-artifact tags are never legitimate subtitle content. Drop paired
-    # blocks together with the commentary they wrap (even across lines), then
-    # drop any stray/unpaired artifact tags. Styling markup (<i>, <b>, <u>,
-    # <font ...>) is intentionally left untouched.
+    # blocks together with the commentary they wrap (even across lines). An
+    # unpaired OPENING tag (e.g. a truncated response ending mid-<summary>)
+    # consumes the commentary to the end of its line only; later lines may be
+    # legitimate dialogue and are kept. Unpaired CLOSING tags get tag-only
+    # removal: they terminate a block, so text after them is dialogue.
+    # Styling markup (<i>, <b>, <u>, <font ...>) is intentionally left untouched.
     text = re.sub(
         r"<(summary|scene|synopsis|translation)\b[^>]*>.*?</\1\s*>",
         " ",
@@ -195,7 +198,13 @@ def _clean_translation_text(value: object) -> str:
         flags=re.IGNORECASE | re.DOTALL,
     )
     text = re.sub(
-        r"</?(?:summary|scene|synopsis|translation)\b[^>]*>",
+        r"<(?:summary|scene|synopsis|translation)\b[^>]*>[^\n]*",
+        " ",
+        text,
+        flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        r"</(?:summary|scene|synopsis|translation)\b[^>]*>",
         " ",
         text,
         flags=re.IGNORECASE,
@@ -213,7 +222,9 @@ def _clean_translation_text(value: object) -> str:
         if not stripped:
             continue
         lines.append(stripped)
-    result = " ".join(lines).strip()
+    # Keep surviving lines as separate lines (an unpaired opening artifact tag
+    # only consumes its own line; later dialogue lines must stay intact).
+    result = "\n".join(lines).strip()
     if not result:
         raise LocalJsonTranslationError("The local model returned an empty translation")
     return result

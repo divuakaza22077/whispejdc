@@ -158,6 +158,39 @@ def test_empty_after_cleaning_triggers_retryable_error():
         raise AssertionError("commentary-only text must raise a retryable error")
 
 
+def test_unpaired_opening_summary_commentary_only_raises():
+    try:
+        _clean_via_parse("<summary>She moans")
+    except local_json.LocalJsonTranslationError:
+        pass
+    else:
+        raise AssertionError("commentary after an unpaired opening tag must not survive")
+
+
+def test_unpaired_opening_summary_consumes_to_end_of_line():
+    assert _clean_via_parse("Come here. <summary>She moans") == "Come here."
+
+
+def test_unpaired_opening_tag_keeps_subsequent_lines():
+    text = "Come here.\n<summary>She moans\nDialogue line."
+    assert _clean_via_parse(text) == "Come here.\nDialogue line."
+
+
+def test_unpaired_opening_tag_with_attributes_and_case_is_consumed():
+    assert _clean_via_parse('Come here. <Scene mood="tense">She moans') == "Come here."
+
+
+def test_unpaired_closing_tag_removes_only_the_tag():
+    result = _clean_via_parse("Hello </summary> world")
+    assert "</summary>" not in result
+    # Whitespace-agnostic: double-space collapse is a deferred minor finding.
+    assert " ".join(result.split()) == "Hello world"
+
+
+def test_styling_tags_survive_unpaired_artifact_cleanup():
+    assert _clean_via_parse("<i>Come here.</i> <summary>She moans") == "<i>Come here.</i>"
+
+
 def test_noncontiguous_cue_ids_and_timestamps_are_preserved(monkeypatch, tmp_path: Path):
     source = tmp_path / "input.ja.srt"
     destination = tmp_path / "output.english.srt"
