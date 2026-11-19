@@ -1,8 +1,8 @@
 # Qwen Pipeline — Architecture & Reference
 
-> **Status**: Current as of v1.8.5-dev (post-Phase 4 Strangulation)
+> **Status**: Updated for v1.9.5 / accuracy-first timing changes
 > **Source of truth**: `whisperjav/pipelines/qwen_pipeline.py`
-> **Last verified against code**: 2026-02-20
+> **Last verified against code**: 2026-10-26
 
 ---
 
@@ -71,9 +71,9 @@ Media File
     │
     ▼
 ┌──────────────────────────────────────────────────────────┐
-│ Phase 4: Speech Segmentation / VAD (default: TEN)        │
-│   SpeechSegmenterFactory → speech_regions_per_scene{}    │
-│   Used by: VadGroupedFramer, Sentinel recovery           │
+│ Phase 4: Speech Segmentation / VAD (default: WhisperSeg) │
+│   VadGroupedFramer owns the canonical VAD call           │
+│   Used by: frame timing, Sentinel recovery, hardening    │
 └──────────────────────────────────────────────────────────┘
     │
     ▼
@@ -171,7 +171,7 @@ Step-Down Retry (if enabled):
 | 1 | Audio Extraction | 48kHz WAV | `AudioExtractor` | — |
 | 2 | Scene Detection | `semantic` | `SceneDetectorFactory` | — |
 | 3 | Speech Enhancement | `none` | `create_enhancer_direct()` | Block 1 |
-| 4 | Speech Segmentation | `ten` (TEN VAD) | `SpeechSegmenterFactory` | — |
+| 4 | Speech Segmentation | `whisperseg` (JA-ASMR VAD) | `VadGroupedFramer` / `SpeechSegmenterFactory` | — |
 | 5 | ASR Transcription | Assembly mode | `DecoupledSubtitlePipeline` | Block 2 |
 | 6 | Scene SRT Gen | — | `WhisperResult.to_srt_vtt()` | — |
 | 7 | SRT Stitching | — | `SRTStitcher` | — |
@@ -189,7 +189,8 @@ When `safe_chunking=True` (default):
 
 ### Phase 4: VAD Configuration
 
-The speech segmenter runs on every scene and produces `speech_regions_per_scene{}`.
+For the default `vad-grouped` framer, the framer owns the single canonical
+speech-segmentation call and stores its regions in `FramingResult.metadata`.
 These regions are used by:
 1. **VadGroupedFramer** — to create temporal frames based on VAD groups
 2. **Alignment Sentinel** — for VAD-guided collapse recovery (Strategy C)
@@ -614,7 +615,7 @@ Controlled by `--qwen-timestamp-mode`. Applied during hardening (Step 9).
 | **Aligner + Interpolation** | `aligner_interpolation` | Default in pipeline constructor. Keeps valid aligner timestamps; interpolates null timestamps using character-length-based math between anchors. |
 | **Aligner + VAD Fallback** | `aligner_vad_fallback` | Default in CLI. Keeps valid aligner timestamps; distributes null timestamps proportionally across scene duration. |
 | **Aligner Only** | `aligner_only` | Raw aligner output. Null timestamps remain as zeros. For diagnostics. |
-| **VAD Only** | `vad_only` | Discards aligner timestamps entirely. Distributes all segments proportionally by character count. |
+| **VAD Only** | `vad_only` | Discards aligner timestamps entirely. Distributes text over the detected speech regions inside each VAD group, avoiding internal silence gaps. |
 
 ---
 

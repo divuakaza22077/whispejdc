@@ -14,12 +14,19 @@ VRAM cleanup (audit M5 resolution):
 """
 
 from pathlib import Path
+import math
+import re
 from typing import Any, Union
 
 import numpy as np
 
 from whisperjav.modules.subtitle_pipeline.types import AlignmentResult, WordTimestamp
 from whisperjav.utils.logger import logger
+
+
+def _alignment_text_key(text: str) -> str:
+    """Normalize text for an aligner/master transcript integrity check."""
+    return re.sub(r"[^\w]", "", text or "", flags=re.UNICODE)
 
 
 class Qwen3ForcedAlignerAdapter:
@@ -208,6 +215,38 @@ class Qwen3ForcedAlignerAdapter:
                 )
                 for wd in word_dicts
             ]
+
+            reconstructed = "".join(word.word for word in words)
+            times_valid = all(
+                math.isfinite(word.start)
+                and math.isfinite(word.end)
+                and word.start >= 0.0
+                and word.end >= word.start
+                and (i == 0 or word.start >= words[i - 1].start)
+                for i, word in enumerate(words)
+            )
+            if _alignment_text_key(reconstructed) != _alignment_text_key(master_text) or not times_valid:
+                logger.warning(
+                    "[Qwen3ForcedAligner] Rejecting invalid alignment for scene %d "
+                    "(text_match=%s, times_valid=%s); caller will fall back to VAD timing",
+                    i,
+                    _alignment_text_key(reconstructed) == _alignment_text_key(master_text),
+                    times_valid,
+                )
+                alignment_results.append(
+                    AlignmentResult(
+                        words=[],
+                        metadata={
+                            "scene_index": i,
+                            "aligner": "qwen3",
+                            "invalid_alignment": True,
+                            "text_match": _alignment_text_key(reconstructed)
+                            == _alignment_text_key(master_text),
+                            "times_valid": times_valid,
+                        },
+                    )
+                )
+                continue
 
             alignment_results.append(
                 AlignmentResult(

@@ -1,7 +1,8 @@
 """
 WhisperJAV Translation Module
 
-Provides AI-powered subtitle translation via PySubtrans.
+Provides AI-powered subtitle translation via PySubtrans plus a direct,
+strict-JSON local LLM path for preserving SRT timings and explicit vocabulary.
 
 For programmatic usage (e.g., from main pipeline):
     from whisperjav.translate import translate_with_config
@@ -20,7 +21,7 @@ For CLI usage:
 # when main.py imports translate_with_config. The CLI has its own entry point
 # (whisperjav-translate) that handles dependency checking appropriately.
 # Users who need cli can still do: from whisperjav.translate import cli
-from . import core, providers, service
+from . import core, local_json, providers, service
 
 # Export Ollama manager for programmatic usage
 from .ollama_manager import OllamaError, OllamaManager
@@ -36,6 +37,7 @@ __all__ = [
     # Submodules (cli omitted - use entry point or explicit import)
     'core',
     'providers',
+    'local_json',
     'service',
     # Service layer exports
     'translate_with_config',

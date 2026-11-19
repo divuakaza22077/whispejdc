@@ -79,6 +79,15 @@ PROVIDER_CONFIGS = {
         'model': 'llama-8b',          # Default: good quality, 6GB VRAM
         'env_var': None               # No API key needed
     },
+    'local-json': {
+        'pysubtrans_name': None,      # Direct SRT JSON path; does not use PySubtrans
+        'model': 'qwen3-8b-uncensored',
+        'env_var': None,
+        'display_name': 'Local JSON (uncensored)',
+        'supports_conversation': True,
+        'supports_system_messages': True,
+        'description': 'Uncensored local LLM with strict JSON SRT preservation'
+    },
     'custom': {
         'pysubtrans_name': 'Custom Server',  # Custom Server avoids Responses API misrouting (#178)
         'model': '',                   # User provides via --translate-model

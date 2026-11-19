@@ -844,54 +844,60 @@ class QwenPipeline(BasePipeline):
         # ==============================================================
         speech_regions_per_scene = {}  # scene_idx -> SegmentationResult
 
-        if self.segmenter_backend != "none":
-            logger.info("[QwenPipeline PID %s] Phase 4: Speech segmentation (backend=%s)", os.getpid(), self.segmenter_backend)
+        if self.segmenter_backend != "none" and self.framer_backend == "vad-grouped":
+            # VadGroupedFramer is the canonical Phase-4 owner. The previous
+            # implementation ran the same segmenter here and again inside the
+            # framer, which could produce divergent regions and made synthetic
+            # vad_only timing less reproducible.
+            logger.info(
+                "[QwenPipeline PID %s] Phase 4: segmentation delegated to "
+                "canonical framer (backend=%s)",
+                os.getpid(),
+                self.segmenter_backend,
+            )
+            master_metadata["stages"]["segmentation"] = {
+                "backend": self.segmenter_backend,
+                "delegated_to_framer": True,
+                "scenes_with_vad": 0,
+                "time_sec": 0.0,
+            }
+        elif self.segmenter_backend != "none":
+            # Non-VAD framers (full-scene, srt-source) still need the Phase-4
+            # regions for hardening and diagnostics, so retain one explicit VAD
+            # pass for those modes.
             phase4_start = time.time()
-
             from whisperjav.modules.speech_segmentation import SpeechSegmenterFactory
+
             segmenter_kwargs = dict(self.segmenter_config or {})
             segmenter_kwargs["max_group_duration_s"] = self.segmenter_max_group_duration
-            # v1.8.12: forward chunk_threshold_s so the constructor value (GUI
-            # slider / CLI flag / ensemble default / default 0.3) reaches the
-            # factory. Injected AFTER copying segmenter_config so the scalar wins
-            # over any chunk_threshold_s that rode in via the YAML/sensitivity.
-            # (v1.9.0: the old anime 0.5 clobber that fed this was removed — see
-            # the __init__ note near the generator_backend branch.)
             segmenter_kwargs["chunk_threshold_s"] = self.segmenter_chunk_threshold
-            # v1.9.0: asymmetric padding — the pipeline owns the qwen/anime defaults
-            # (start 100 / end 200 ms). Same scalar-injection pattern as group/chunk:
-            # GUI/CLI overrides populate these scalars, segmenter_config carries only
-            # threshold/min-duration. Backends that lack start/end_pad_ms strip them
-            # via the factory's _sanitize_params; whisperseg consumes them.
             segmenter_kwargs["start_pad_ms"] = self.segmenter_start_pad_ms
             segmenter_kwargs["end_pad_ms"] = self.segmenter_end_pad_ms
             segmenter = SpeechSegmenterFactory.create(
                 self.segmenter_backend,
                 **segmenter_kwargs,
             )
-
-            for idx, (scene_path, start_sec, end_sec, dur_sec) in enumerate(_vad_scene_paths):
-                try:
-                    seg_result = segmenter.segment(scene_path, sample_rate=16000)
-                    speech_regions_per_scene[idx] = seg_result
-                    logger.debug(
-                        "Phase 4: Scene %d/%d — %d speech segments (coverage=%.1f%%)",
-                        idx + 1, len(_vad_scene_paths),
-                        len(seg_result.segments),
-                        seg_result.speech_coverage_ratio * 100,
-                    )
-                except Exception as e:
-                    logger.warning(f"Phase 4: Scene {idx + 1} segmentation failed: {e}, will transcribe full scene")
-
-            segmenter.cleanup()
-            del segmenter
-
+            try:
+                for idx, (scene_path, _start_sec, _end_sec, _dur_sec) in enumerate(_vad_scene_paths):
+                    try:
+                        seg_result = segmenter.segment(scene_path, sample_rate=16000)
+                        speech_regions_per_scene[idx] = seg_result
+                    except Exception as e:
+                        logger.warning(
+                            "Phase 4: Scene %d segmentation failed: %s, "
+                            "will use framer/full-scene boundaries",
+                            idx + 1,
+                            e,
+                        )
+            finally:
+                segmenter.cleanup()
+                del segmenter
             master_metadata["stages"]["segmentation"] = {
                 "backend": self.segmenter_backend,
+                "delegated_to_framer": False,
                 "scenes_with_vad": len(speech_regions_per_scene),
                 "time_sec": time.time() - phase4_start,
             }
-            logger.info("[QwenPipeline PID %s] Phase 4: Complete (%.1fs)", os.getpid(), time.time() - phase4_start)
         else:
             logger.info("[QwenPipeline PID %s] Phase 4: Skipped (segmenter=none)", os.getpid())
 

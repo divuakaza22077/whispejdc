@@ -150,6 +150,8 @@ def resolve_config(cli_args, settings: Optional[dict] = None) -> dict:
             # Map CLI arg names to config keys
             if key == 'target':
                 config['target_language'] = value
+            elif key == 'source':
+                config['source'] = value
             elif key == 'scene_threshold':
                 config['scene_threshold'] = value
             elif key == 'max_batch_size':

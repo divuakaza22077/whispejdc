@@ -13,6 +13,9 @@ from .providers import PROVIDER_CONFIGS, SUPPORTED_TARGETS
 def print_env_commands(provider: str, api_key: str, export_dotenv: bool = False):
     """Print environment variable commands for user's shell."""
     env_var = PROVIDER_CONFIGS[provider]['env_var']
+    if not env_var:
+        print("\nThis provider does not require an API key or environment variable.")
+        return
 
     print("\nTo set the API key in your current session:")
     print("\n# For Windows Command Prompt:")
@@ -31,6 +34,9 @@ def write_dotenv_file(provider: str, api_key: str):
     """Write .env file for persistent API key storage."""
     dotenv_path = Path.cwd() / '.env'
     env_var = PROVIDER_CONFIGS[provider]['env_var']
+    if not env_var:
+        print("\nThis provider does not use API-key storage.")
+        return False
 
     try:
         # Read existing .env if it exists
@@ -76,7 +82,8 @@ def interactive_configure():
     print("   Available providers:")
     for i, (key, config) in enumerate(PROVIDER_CONFIGS.items(), 1):
         current = " (current)" if settings.get('provider') == key else ""
-        print(f"   {i}. {config['pysubtrans_name']} ({key}){current}")
+        display_name = config.get('display_name') or config.get('pysubtrans_name') or key.title()
+        print(f"   {i}. {display_name} ({key}){current}")
 
     while True:
         choice = input(f"\n   Select provider [1-{len(PROVIDER_CONFIGS)}] (or Enter to keep current): ").strip()
@@ -96,19 +103,24 @@ def interactive_configure():
     provider_config = PROVIDER_CONFIGS[provider]
 
     # API Key
-    print(f"\n2. API Key for {provider_config['pysubtrans_name']}")
-    print(f"   Environment variable: {provider_config['env_var']}")
-
-    current_key = os.getenv(provider_config['env_var'], '')
-    if current_key:
-        print(f"   Current key from environment: {current_key[:8]}...")
-        use_current = input("   Use current environment key? [Y/n]: ").strip().lower()
-        if use_current != 'n':
-            api_key = current_key
+    display_name = provider_config.get('display_name') or provider_config.get('pysubtrans_name') or provider.title()
+    print(f"\n2. API Key for {display_name}")
+    env_var = provider_config.get('env_var')
+    if not env_var:
+        print("   No API key required for this local provider.")
+        api_key = ''
+    else:
+        print(f"   Environment variable: {env_var}")
+        current_key = os.getenv(env_var, '')
+        if current_key:
+            print(f"   Current key from environment: {current_key[:8]}...")
+            use_current = input("   Use current environment key? [Y/n]: ").strip().lower()
+            if use_current != 'n':
+                api_key = current_key
+            else:
+                api_key = input("   Enter API key: ").strip()
         else:
             api_key = input("   Enter API key: ").strip()
-    else:
-        api_key = input("   Enter API key: ").strip()
 
     if api_key:
         save_to_dotenv = input("   Save to .env file? [y/N]: ").strip().lower()
@@ -139,13 +151,16 @@ def interactive_configure():
 
     # Translation tone
     print(f"\n5. Translation Tone/Style")
-    print("   1. standard (clean, professional)")
-    print("   2. pornify (explicit, adult-oriented)")
+    print("   1. standard (faithful, professional)")
+    print("   2. contextual (explicit only where the source is explicit)")
+    print("   3. pornify (explicit, adult-oriented)")
     current_tone = settings.get('tone', 'standard')
     tone_choice = input(f"   Select tone [1-2] (Enter to keep {current_tone}): ").strip()
     if tone_choice == '1':
         settings['tone'] = 'standard'
     elif tone_choice == '2':
+        settings['tone'] = 'contextual'
+    elif tone_choice == '3':
         settings['tone'] = 'pornify'
 
     # Advanced settings

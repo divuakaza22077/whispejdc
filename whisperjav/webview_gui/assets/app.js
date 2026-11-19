@@ -7310,13 +7310,13 @@ const ProviderUIManager = {
                 if (modelOverrideEl) modelOverrideEl.style.display = '';
                 this.updateModelDropdown('ollama', tabContext);
             }
-        } else if (provider === 'local') {
+        } else if (provider === 'local' || provider === 'local-json') {
             if (apiKeyRow) apiKeyRow.style.display = 'none';
             if (ollamaPanel) ollamaPanel.style.display = 'none';
-            if (deprecation) deprecation.style.display = 'block';
+            if (deprecation) deprecation.style.display = provider === 'local' ? 'block' : 'none';
             if (modelEl) modelEl.style.display = '';
             if (modelOverrideEl) modelOverrideEl.style.display = '';
-            this.updateModelDropdown('local', tabContext);
+            this.updateModelDropdown(provider, tabContext);
         } else {
             // Cloud / custom provider
             if (apiKeyRow) apiKeyRow.style.display = '';
@@ -7339,6 +7339,7 @@ const ProviderUIManager = {
         if (!modelSelect) return;
 
         const localModelLabels = {
+            'qwen3-8b-uncensored': 'Qwen3 8B abliterated (uncensored, ~6GB)',
             'gemma-9b': 'gemma-9b (8GB)',
             'llama-8b': 'llama-8b (6GB)',
             'llama-3b': 'llama-3b (3GB)',
@@ -7360,7 +7361,7 @@ const ProviderUIManager = {
         modelSelect.innerHTML = '<option value="">Default</option>' +
             models.map(m => {
                 let label = m;
-                if (provider === 'local') label = localModelLabels[m] || m;
+                if (provider === 'local' || provider === 'local-json') label = localModelLabels[m] || m;
                 return `<option value="${m}">${label}</option>`;
             }).join('');
 
@@ -7368,6 +7369,9 @@ const ProviderUIManager = {
 
         if (provider === 'local' && models.includes('gemma-9b')) {
             if (!currentValue) modelSelect.value = 'gemma-9b';
+        }
+        if (provider === 'local-json' && models.includes('qwen3-8b-uncensored')) {
+            if (!currentValue) modelSelect.value = 'qwen3-8b-uncensored';
         }
     },
 
@@ -7461,6 +7465,7 @@ const TranslatorManager = {
 
     // Provider model options (Ollama models are now driven by OllamaStateManager)
     providerModels: {
+        'local-json': ['qwen3-8b-uncensored', 'llama-8b', 'gemma-9b', 'llama-3b'],
         local: ['gemma-9b', 'llama-8b', 'llama-3b', 'auto'],
         // #325: deepseek-chat/-reasoner deprecate 2026-07-24; v4 names per
         // https://api-docs.deepseek.com/ (pro = thinking; flash is sent with thinking off).
@@ -7522,6 +7527,7 @@ const TranslatorManager = {
         if (!modelSelect) return;
 
         const localModelLabels = {
+            'qwen3-8b-uncensored': 'Qwen3 8B abliterated (uncensored, ~6GB)',
             'gemma-9b': 'gemma-9b (8GB)',
             'llama-8b': 'llama-8b (6GB)',
             'llama-3b': 'llama-3b (3GB)',
@@ -7532,7 +7538,7 @@ const TranslatorManager = {
         modelSelect.innerHTML = '<option value="">Default</option>' +
             models.map(m => {
                 let label = m;
-                if (provider === 'local') label = localModelLabels[m] || m;
+                if (provider === 'local' || provider === 'local-json') label = localModelLabels[m] || m;
                 return `<option value="${m}">${label}</option>`;
             }).join('');
     },
@@ -7542,8 +7548,9 @@ const TranslatorManager = {
         if (!statusEl) return;
 
         // Ollama/Local/custom providers don't need API key
-        if (provider === 'ollama' || provider === 'local' || provider === 'custom') {
+        if (provider === 'ollama' || provider === 'local' || provider === 'local-json' || provider === 'custom') {
             if (provider === 'ollama') statusEl.textContent = 'Ollama (No API Key)';
+            else if (provider === 'local-json') statusEl.textContent = 'Local JSON (No API)';
             else if (provider === 'local') statusEl.textContent = 'Local (No API)';
             else statusEl.textContent = 'Custom (No API)';
             statusEl.className = 'api-status configured';
@@ -8017,6 +8024,7 @@ const TranslateIntegrationManager = {
 const TranslationSettingsModal = {
     // Provider model options (Ollama models are now driven by OllamaStateManager)
     providerModels: {
+        'local-json': ['qwen3-8b-uncensored', 'llama-8b', 'gemma-9b', 'llama-3b'],
         local: ['gemma-9b', 'llama-8b', 'llama-3b', 'auto'],
         // #325: deepseek-chat/-reasoner deprecate 2026-07-24; v4 names per
         // https://api-docs.deepseek.com/ (pro = thinking; flash is sent with thinking off).
@@ -8236,6 +8244,7 @@ const TranslationSettingsModal = {
         if (!modelSelect) return;
 
         const localModelLabels = {
+            'qwen3-8b-uncensored': 'Qwen3 8B abliterated (uncensored, ~6GB)',
             'gemma-9b': 'gemma-9b (8GB)',
             'llama-8b': 'llama-8b (6GB)',
             'llama-3b': 'llama-3b (3GB)',
@@ -8246,13 +8255,16 @@ const TranslationSettingsModal = {
         modelSelect.innerHTML = '<option value="">Default</option>' +
             models.map(m => {
                 let label = m;
-                if (provider === 'local') label = localModelLabels[m] || m;
+                if (provider === 'local' || provider === 'local-json') label = localModelLabels[m] || m;
                 return `<option value="${m}">${label}</option>`;
             }).join('');
 
         // Set default model for local provider to gemma-9b
         if (provider === 'local' && models.includes('gemma-9b')) {
             modelSelect.value = 'gemma-9b';
+        }
+        if (provider === 'local-json' && models.includes('qwen3-8b-uncensored')) {
+            modelSelect.value = 'qwen3-8b-uncensored';
         }
     },
 
@@ -8263,9 +8275,10 @@ const TranslationSettingsModal = {
         const apiKey = document.getElementById('translationApiKey')?.value || '';
 
         // Ollama/Local/custom providers don't need API key testing
-        if (provider === 'ollama' || provider === 'local' || provider === 'custom') {
+        if (provider === 'ollama' || provider === 'local' || provider === 'local-json' || provider === 'custom') {
             if (statusEl) {
                 if (provider === 'ollama') statusEl.textContent = 'Ollama (No API Key)';
+                else if (provider === 'local-json') statusEl.textContent = 'Local JSON (No API)';
                 else if (provider === 'local') statusEl.textContent = 'Local (No API)';
                 else statusEl.textContent = 'Custom (No API)';
                 statusEl.className = 'api-status connected';

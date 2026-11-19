@@ -659,6 +659,7 @@ class DecoupledSubtitlePipeline:
         )
         step57_start = _time.monotonic()
         scene_alignments: list[list[list[dict[str, Any]]]] = []
+        alignment_invalid = False
 
         # The aligner loads only now, after all text is generated. A failed load
         # (first use with an interrupted model download, out of memory) used to
@@ -718,6 +719,9 @@ class DecoupledSubtitlePipeline:
                         )
                         # Unpack results back to per-frame positions
                         for i, frame_idx in enumerate(batch_indices):
+                            if batch_results[i].metadata.get("invalid_alignment"):
+                                alignment_invalid = True
+                                continue
                             word_dicts = [
                                 {
                                     "word": w.word,
@@ -742,6 +746,9 @@ class DecoupledSubtitlePipeline:
                                     language=self.language,
                                     audio_durations=[batch_durations[i]],
                                 )
+                                if align_result.metadata.get("invalid_alignment"):
+                                    alignment_invalid = True
+                                    continue
                                 word_dicts = [
                                     {
                                         "word": w.word,
@@ -788,6 +795,14 @@ class DecoupledSubtitlePipeline:
             "[DecoupledPipeline] Steps 5-7: Complete — %d scenes aligned, %d total words (%.1fs)",
             n_scenes, total_words, elapsed,
         )
+
+        if alignment_invalid:
+            self.alignment_unavailable = (
+                "ForcedAligner returned text/timestamp data that failed integrity validation; "
+                "subtitle times come from speech regions instead; the text is kept"
+            )
+            logger.warning("[DecoupledPipeline] %s", self.alignment_unavailable)
+            return None
 
         return scene_alignments
 
@@ -972,8 +987,18 @@ class DecoupledSubtitlePipeline:
                         words = []
                         for fi, (frame, text) in enumerate(zip(frames, texts)):
                             if text.strip():
+                                frame_regions = None
+                                if frame_speech_regions and scene_idx < len(frame_speech_regions):
+                                    scene_frame_regions = frame_speech_regions[scene_idx]
+                                    if scene_frame_regions and fi < len(scene_frame_regions):
+                                        frame_regions = scene_frame_regions[fi]
                                 words.extend(
-                                    split_frame_to_words(text, display_starts[fi], frame.end)
+                                    split_frame_to_words(
+                                        text,
+                                        display_starts[fi],
+                                        frame.end,
+                                        speech_regions=frame_regions,
+                                    )
                                 )
                         word_count = len(words)
                         # G1 complement: VAD_ONLY preserves exact frame boundaries —

@@ -73,8 +73,10 @@ nav:
     - GUI Walkthrough: guides/gui_user_guide.md
     - Common Workflows: user-guide/workflows.md
     - CLI Reference: user-guide/cli-reference.md
-    - Output Formats: user-guide/output-formats.md
-    - Translation: user-guide/translation.md
+     - Output Formats: user-guide/output-formats.md
+     - Translation: user-guide/translation.md
+     - Local JSON Translation: guides/local_json_translation.md
+     - Accuracy-first RTX 4060: guides/accuracy_first_rtx4060.md
   - Pipelines:
     - pipelines/index.md
     - Ensemble Mode: pipelines/ensemble.md

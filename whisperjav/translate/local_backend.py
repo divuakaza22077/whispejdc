@@ -171,6 +171,12 @@ _keep_server_log: bool = False  # Set when something has pointed the user at the
 # These models have content filters removed for unrestricted translation
 # VRAM estimates include model + 8K context KV cache
 MODEL_REGISTRY = {
+    'qwen3-8b-uncensored': {
+        'repo': 'mradermacher/Qwen3-8B-abliterated-GGUF',
+        'file': 'Qwen3-8B-abliterated.Q4_K_M.gguf',
+        'vram': 6.0,
+        'desc': 'Qwen3 8B abliterated - strongest uncensored local translation choice'
+    },
     'llama-3b': {
         'repo': 'mradermacher/Llama-3.2-3B-Instruct-uncensored-GGUF',
         'file': 'Llama-3.2-3B-Instruct-uncensored.Q4_K_M.gguf',
@@ -1425,6 +1431,7 @@ def ensure_model_downloaded(model_id: str) -> Path:
     # Model needs to be downloaded - inform user
     # Estimate sizes based on quantization (Q4_K_M ≈ 0.5 bytes/param)
     size_estimates = {
+        'qwen3-8b-uncensored': '~5.0 GB',
         'llama-3b': '~2.0 GB',
         'llama-8b': '~4.7 GB',
         'gemma-9b': '~5.5 GB',

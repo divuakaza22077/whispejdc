@@ -26,7 +26,7 @@ Audit H3 resolution:
 
 import re
 from pathlib import Path
-from typing import Any, Union
+from typing import Any, Optional, Union
 
 from whisperjav.utils.logger import logger
 
@@ -262,6 +262,7 @@ def split_frame_to_words(
     text: str,
     start: float,
     end: float,
+    speech_regions: Optional[list[tuple[float, float]]] = None,
 ) -> list[dict[str, Any]]:
     """Split frame text into pseudo-words with proportional timestamps.
 
@@ -272,6 +273,10 @@ def split_frame_to_words(
         text: Frame text (may contain multiple sentences).
         start: Frame start time in seconds.
         end: Frame end time in seconds.
+        speech_regions: Optional speech intervals inside the frame. When
+            supplied, synthetic timestamps are distributed over speech time
+            rather than across intervening silence. The audio frame itself is
+            unchanged; this only affects display timing.
 
     Returns:
         List of ``{'word': str, 'start': float, 'end': float}`` dicts.
@@ -292,24 +297,59 @@ def split_frame_to_words(
     if len(chunks) == 1 and len(text) > 20:
         chunks = _split_into_chunks(text, max_chars=10)
 
-    # Single chunk (short text) — return as-is
-    if len(chunks) == 1:
-        return [{"word": chunks[0], "start": start, "end": end}]
+    # Clip and normalize speech regions. VAD-grouped framers provide
+    # scene-relative intervals; clipping also handles the refined display start
+    # used by the 3a timing path.
+    intervals: list[tuple[float, float]] = []
+    for region_start, region_end in speech_regions or []:
+        clipped_start = max(float(start), float(region_start))
+        clipped_end = min(float(end), float(region_end))
+        if clipped_end > clipped_start:
+            intervals.append((clipped_start, clipped_end))
+    intervals.sort()
+
+    if intervals:
+        speech_duration = sum(region_end - region_start for region_start, region_end in intervals)
+
+        def map_speech_offset(offset: float) -> float:
+            remaining = max(0.0, min(offset, speech_duration))
+            for region_start, region_end in intervals:
+                region_duration = region_end - region_start
+                if remaining <= region_duration:
+                    return region_start + remaining
+                remaining -= region_duration
+            return intervals[-1][1]
+
+        if len(chunks) == 1:
+            return [{
+                "word": chunks[0],
+                "start": map_speech_offset(0.0),
+                "end": map_speech_offset(speech_duration),
+            }]
+    else:
+        speech_duration = end - start
+
+        def map_speech_offset(offset: float) -> float:
+            return start + max(0.0, min(offset, speech_duration))
+
+        if len(chunks) == 1:
+            return [{"word": chunks[0], "start": start, "end": end}]
 
     # Distribute timestamps proportionally by character count
     total_chars = sum(len(c) for c in chunks)
-    duration = end - start
     words: list[dict[str, Any]] = []
-    cursor = start
+    speech_cursor = 0.0
 
     for i, chunk in enumerate(chunks):
+        chunk_duration = speech_duration * (len(chunk) / total_chars)
+        chunk_start = map_speech_offset(speech_cursor)
         if i == len(chunks) - 1:
-            # Last chunk: snap to frame end to avoid float drift
-            chunk_end = end
+            # Last chunk: snap to the final speech boundary to avoid float drift
+            chunk_end = map_speech_offset(speech_duration)
         else:
-            chunk_end = cursor + duration * (len(chunk) / total_chars)
-        words.append({"word": chunk, "start": cursor, "end": chunk_end})
-        cursor = chunk_end
+            chunk_end = map_speech_offset(speech_cursor + chunk_duration)
+        words.append({"word": chunk, "start": chunk_start, "end": chunk_end})
+        speech_cursor += chunk_duration
 
     return words
 

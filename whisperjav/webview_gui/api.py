@@ -3780,7 +3780,7 @@ class WhisperJAVAPI:
             for key, config in PROVIDER_CONFIGS.items():
                 providers.append({
                     "id": key,
-                    "name": key.upper() if key in ('glm', 'gpt') else key.title(),
+                    "name": config.get("display_name") or (key.upper() if key in ('glm', 'gpt') else key.title()),
                     "model": config.get('model'),
                     "env_var": config.get('env_var'),
                     "has_api_key": bool(os.getenv(config.get('env_var') or ''))
@@ -4136,11 +4136,11 @@ class WhisperJAVAPI:
                     return {"success": False, "error": f"Ollama check failed: {e}"}
 
             # Local/Custom providers don't require API keys
-            if provider in ('local', 'custom'):
+            if provider in ('local', 'local-json', 'custom'):
                 return {
                     "success": True,
                     "message": f"{provider.capitalize()} provider - no API key required",
-                    "local": provider == 'local'
+                    "local": provider in ('local', 'local-json')
                 }
 
             # Get API key

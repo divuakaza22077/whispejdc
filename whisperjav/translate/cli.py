@@ -26,29 +26,29 @@ from whisperjav.utils.console import setup_console, print_missing_extra_error
 setup_console()
 
 # Check for translate extra dependencies before importing them
-def _check_translate_dependencies():
-    """Check if translation dependencies are installed."""
+def _check_translate_dependencies(*, require_pysubtrans: bool = True, require_openai: bool = True):
+    """Check only the dependencies required by the selected translation path."""
     missing = []
 
-    try:
-        import PySubtrans  # noqa: F401 - Note: package name is 'pysubtrans' but import is 'PySubtrans'
-    except ImportError:
-        missing.append("pysubtrans")
+    if require_pysubtrans:
+        try:
+            import PySubtrans  # noqa: F401 - package is 'pysubtrans', import is 'PySubtrans'
+        except ImportError:
+            missing.append("pysubtrans")
 
-    try:
-        import openai  # noqa: F401
-    except ImportError:
-        missing.append("openai")
+    if require_openai:
+        try:
+            import openai  # noqa: F401
+        except ImportError:
+            missing.append("openai")
 
     if missing:
         print_missing_extra_error(
             extra_name="translate",
             missing_packages=missing,
-            feature_description="AI-powered subtitle translation using PySubtrans"
+            feature_description="AI-powered subtitle translation"
         )
         sys.exit(1)
-
-_check_translate_dependencies()
 
 # ===========================================================================
 # Standard imports (after dependency check)
@@ -214,7 +214,7 @@ def main():
     )
 
     # Required arguments
-    parser.add_argument('-i', '--input', nargs='+', required=True,
+    parser.add_argument('-i', '--input', nargs='+', required=False,
                         help='Input subtitle file(s), directory, or glob pattern (.srt). '
                              'Supports: -i file.srt, -i dir/, -i "*.srt", -i a.srt b.srt')
     parser.add_argument('--recursive', '-r', action='store_true',
@@ -231,7 +231,9 @@ def main():
     translation_group.add_argument(
         '--model',
         help="Model override. For --provider local: llama-8b (6GB VRAM, default), "
-             "gemma-9b (8GB VRAM, best), llama-3b (3GB VRAM), auto"
+             "gemma-9b (8GB VRAM, best), llama-3b (3GB VRAM), auto. "
+             "For --provider local-json: qwen3-8b-uncensored (recommended), "
+             "llama-8b, gemma-9b, llama-3b"
     )
     translation_group.add_argument(
         '-t', '--target',
@@ -431,6 +433,9 @@ def main():
                 print(f"  {m['name']:<30s}  {size:>8s}")
         return
 
+    if not args.input:
+        parser.error("the following arguments are required: -i/--input")
+
     # Validate and collect input files (supports files, directories, and glob patterns)
     import glob as glob_module
 
@@ -497,6 +502,13 @@ def main():
         print(f"Error: Unknown provider: {provider_name}", file=sys.stderr)
         sys.exit(1)
 
+    # The direct local-json path does not import PySubtrans or the cloud SDK.
+    # Keep utility commands and local JSON usable with the minimal runtime.
+    if provider_name == 'local-json':
+        _check_translate_dependencies(require_pysubtrans=False, require_openai=False)
+    else:
+        _check_translate_dependencies(require_pysubtrans=True, require_openai=True)
+
     # Override endpoint if --endpoint provided (create copy to avoid modifying original)
     if hasattr(args, 'endpoint') and args.endpoint:
         provider_config = dict(provider_config)  # Make a copy
@@ -515,7 +527,7 @@ def main():
             provider_config.pop('api_base', None)
 
     # Get API key (not needed for local/custom/ollama providers)
-    if provider_name in ('local', 'custom', 'ollama'):
+    if provider_name in ('local', 'local-json', 'custom', 'ollama'):
         api_key = args.api_key if hasattr(args, 'api_key') and args.api_key else ''
     else:
         env_var = provider_config.get('env_var')
@@ -688,6 +700,9 @@ def main():
     # Batch translation loop
     success_count = 0
     fail_count = 0
+    local_json_api_base = None
+    local_json_batch_size = None
+    local_json_server_started = False
 
     for i, input_path in enumerate(files_to_process):
         # Determine output path for this file
@@ -717,8 +732,82 @@ def main():
                 if i == 0:  # Only print provider info once
                     print(f"Provider: {provider_name} ({model})", file=sys.stderr)
 
-            # Dispatch to local backend (via server) or PySubtrans
-            if provider_name == 'local':
+            # Dispatch to direct local JSON, legacy local backend, or PySubtrans
+            if provider_name == 'local-json':
+                from .local_backend import start_local_server, stop_local_server
+                from .local_json import translate_srt_local_json
+
+                if i == 0:
+                    n_gpu_layers = getattr(args, 'translate_gpu_layers', -1)
+                    n_ctx = getattr(args, 'ollama_num_ctx', None) or 8192
+                    local_json_batch_size = min(
+                        max(1, int(merged.get('max_batch_size', 30))), 8
+                    )
+                    print("\n[CLI] Preparing uncensored local JSON translation...", file=sys.stderr)
+                    print(f"[CLI]   Model: {model}", file=sys.stderr)
+                    print(
+                        "[CLI]   Contract: one JSON translation per cue; "
+                        "original SRT timings are copied unchanged",
+                        file=sys.stderr,
+                    )
+                    if args.endpoint:
+                        local_json_api_base = args.endpoint
+                        diagnostics = None
+                        print(f"[CLI]   Using endpoint: {local_json_api_base}", file=sys.stderr)
+                    else:
+                        try:
+                            local_json_api_base, _port, diagnostics = start_local_server(
+                                model=model,
+                                n_gpu_layers=n_gpu_layers,
+                                n_ctx=n_ctx,
+                                chat_stream=False,
+                            )
+                            local_json_server_started = True
+                        except Exception as e:
+                            print(f"[CLI] ERROR: Failed to start local JSON server: {e}", file=sys.stderr)
+                            sys.exit(1)
+                    print(f"[CLI]   Server ready at: {local_json_api_base}", file=sys.stderr)
+                    print(f"[CLI]   JSON batch size: {local_json_batch_size}", file=sys.stderr)
+                    if diagnostics and diagnostics.inference_speed_tps > 0:
+                        print(
+                            f"[CLI]   Inference speed: {diagnostics.inference_speed_tps:.1f} tokens/sec",
+                            file=sys.stderr,
+                        )
+
+                if not local_json_api_base or local_json_batch_size is None:
+                    raise RuntimeError("Local JSON server was not initialized")
+
+                def _local_json_progress(message):
+                    if not getattr(args, 'no_progress', False):
+                        print(f"[LOCAL-JSON] {message}", file=sys.stderr, flush=True)
+
+                try:
+                    result_path = translate_srt_local_json(
+                        input_path,
+                        output_path,
+                        api_base=local_json_api_base,
+                        model=model,
+                        source_lang=source_lang,
+                        target_lang=target_lang,
+                        tone=effective_tone,
+                        max_batch_size=local_json_batch_size,
+                        temperature=(
+                            args.temperature if args.temperature is not None else 0.1
+                        ),
+                        top_p=provider_options.get('top_p', 0.9),
+                        max_retries=provider_options.get('max_retries', 3),
+                        instruction_file=instruction_file,
+                        api_key=api_key or None,
+                        extra_context=extra_context if extra_context else None,
+                        progress_callback=_local_json_progress,
+                    )
+                finally:
+                    if i == len(files_to_process) - 1 and local_json_server_started:
+                        print("\n[CLI] Stopping local JSON server...", file=sys.stderr)
+                        stop_local_server()
+                        print("[CLI]   Server stopped, GPU memory released", file=sys.stderr)
+
+            elif provider_name == 'local':
                 from .local_backend import start_local_server, stop_local_server
 
                 # Start local LLM server (only once for batch)

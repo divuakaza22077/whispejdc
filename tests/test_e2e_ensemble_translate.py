@@ -85,6 +85,8 @@ def run_cli(args: list, timeout: int = 300) -> subprocess.CompletedProcess:
         cmd,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
         cwd=str(REPO_ROOT)
     )
@@ -116,9 +118,9 @@ class TestEnsembleMode:
 
         args = [
             str(TEST_AUDIO),
-            "--mode", "ensemble",
+            "--ensemble",
             "--output", str(output_dir),
-            "--language", "ja",
+            "--language", "japanese",
             # Use fast settings for testing
             "--pass1-pipeline", "faster",
             "--pass1-sensitivity", "balanced",
@@ -186,6 +188,8 @@ class TestTranslationStandalone:
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=120,
             cwd=str(REPO_ROOT)
         )
@@ -225,9 +229,9 @@ class TestFullPipeline:
 
         args = [
             str(TEST_AUDIO),
-            "--mode", "ensemble",
+            "--ensemble",
             "--output", str(output_dir),
-            "--language", "ja",
+            "--language", "japanese",
             # Fast settings for testing
             "--pass1-pipeline", "faster",
             "--pass1-sensitivity", "balanced",
@@ -300,7 +304,7 @@ class TestCLIValidation:
 
     def test_translate_provider_choices(self):
         """Test that all GUI provider choices are accepted by CLI."""
-        providers = ["deepseek", "openrouter", "gemini", "claude", "gpt", "glm", "groq"]
+        providers = ["deepseek", "openrouter", "gemini", "claude", "gpt", "glm", "groq", "local-json"]
 
         for provider in providers:
             # Just test argument parsing, not actual execution
@@ -357,9 +361,9 @@ def manual_test_full_pipeline():
 
     args = [
         str(TEST_AUDIO),
-        "--mode", "ensemble",
+            "--ensemble",
         "--output", str(output_dir),
-        "--language", "ja",
+            "--language", "japanese",
         "--pass1-pipeline", "faster",
         "--pass1-sensitivity", "balanced",
         "--pass2-pipeline", "faster",

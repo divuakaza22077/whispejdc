@@ -212,6 +212,7 @@ def translate_with_config(
     max_batch_size: Optional[int] = None,
     temperature: Optional[float] = None,
     top_p: Optional[float] = None,
+    max_retries: int = 3,
     stream: bool = False,
     debug: bool = False,
     extra_context: Optional[str] = None,
@@ -305,7 +306,7 @@ def translate_with_config(
     settings = load_settings()
 
     # Resolve API key (not needed for local/custom/ollama providers)
-    if provider in ('local', 'custom', 'ollama'):
+    if provider in ('local', 'local-json', 'custom', 'ollama'):
         resolved_api_key = api_key or ''
     else:
         resolved_api_key = _resolve_api_key(provider_config, api_key)
@@ -382,8 +383,74 @@ def translate_with_config(
 
     # Execute translation
     try:
+        # Direct local JSON provider: bypass PySubtrans so the model cannot leak
+        # Translation>/summary markers into the SRT.  The llama.cpp server is
+        # still reused, but WhisperJAV owns cue IDs and timings end-to-end.
+        if provider == 'local-json':
+            from .local_backend import start_local_server, stop_local_server
+            from .local_json import translate_srt_local_json
+
+            print(f"\n[SERVICE] Local JSON translation mode", file=sys.stderr)
+            print(
+                "[SERVICE]   Explicit adult vocabulary is preserved; "
+                "model output is required to be strict JSON.",
+                file=sys.stderr,
+            )
+            n_ctx = ollama_num_ctx or 8192
+            json_batch_size = min(max(1, int(resolved_max_batch_size)), 8)
+            json_temperature = 0.1 if temperature is None else float(temperature)
+            if json_batch_size != resolved_max_batch_size:
+                print(
+                    f"[SERVICE]   JSON batch size capped at {json_batch_size} "
+                    "for translation accuracy and context safety",
+                    file=sys.stderr,
+                )
+
+            local_json_server_started = False
+            try:
+                if endpoint:
+                    api_base = endpoint
+                    diagnostics = None
+                    print(f"[SERVICE]   Using custom local JSON endpoint: {endpoint}", file=sys.stderr)
+                else:
+                    api_base, _server_port, diagnostics = start_local_server(
+                        model=resolved_model,
+                        n_gpu_layers=n_gpu_layers,
+                        n_ctx=n_ctx,
+                        chat_stream=False,
+                    )
+                    local_json_server_started = True
+                    print(f"[SERVICE]   Local model server: {api_base}", file=sys.stderr)
+                    if diagnostics and diagnostics.inference_speed_tps > 0:
+                        print(
+                            f"[SERVICE]   Inference speed: "
+                            f"{diagnostics.inference_speed_tps:.1f} tokens/sec",
+                            file=sys.stderr,
+                        )
+                result_path = translate_srt_local_json(
+                    input_file,
+                    resolved_output_path,
+                    api_base=api_base,
+                    model=resolved_model,
+                    source_lang=source_lang,
+                    target_lang=target_lang,
+                    tone=tone,
+                    max_batch_size=json_batch_size,
+                    temperature=json_temperature,
+                    top_p=provider_options.get('top_p', 0.9),
+                    max_retries=max_retries,
+                    instruction_file=resolved_instruction_file,
+                    api_key=resolved_api_key or None,
+                    extra_context=extra_context,
+                    progress_callback=progress_callback,
+                )
+            finally:
+                if local_json_server_started:
+                    print("[SERVICE] Stopping local JSON model server...", file=sys.stderr)
+                    stop_local_server()
+
         # For Ollama provider: use OllamaManager for server detection + model readiness
-        if provider == 'ollama':
+        elif provider == 'ollama':
             from .ollama_manager import OllamaManager
 
             print(f"\n[SERVICE] Ollama Provider Mode", file=sys.stderr)

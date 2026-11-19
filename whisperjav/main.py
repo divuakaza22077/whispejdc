@@ -692,9 +692,9 @@ def parse_arguments():
     )
     translation_group.add_argument(
         "--translate-provider",
-        choices=["deepseek", "openrouter", "gemini", "claude", "gpt", "glm", "groq", "ollama", "local", "custom"],
+        choices=["deepseek", "openrouter", "gemini", "claude", "gpt", "glm", "groq", "ollama", "local", "local-json", "custom"],
         default="deepseek",
-        help="Translation AI provider (default: deepseek). Use 'ollama' for Ollama local LLM. 'local' is deprecated in v1.8.10 — use 'ollama' instead. Use 'custom' with --translate-endpoint for any OpenAI-compatible API."
+        help="Translation AI provider (default: deepseek). Use 'local-json' for the uncensored strict-JSON local SRT path. Use 'ollama' for Ollama local LLM. 'local' is deprecated in v1.8.10 — use 'ollama' instead. Use 'custom' with --translate-endpoint for any OpenAI-compatible API."
     )
     translation_group.add_argument(
         "--translate-target",
@@ -727,7 +727,13 @@ def parse_arguments():
         "--translate-gpu-layers",
         type=int,
         default=-1,
-        help="GPU layers for local LLM (-1=all to GPU, 0=CPU only). Only used with --translate-provider local"
+        help="GPU layers for local LLM (-1=all to GPU, 0=CPU only). Used with local or local-json when no custom endpoint is supplied"
+    )
+    translation_group.add_argument(
+        "--translate-max-retries",
+        type=int,
+        default=3,
+        help="Maximum retries for local JSON translation batches (default: 3)"
     )
     translation_group.add_argument(
         "--stream",
@@ -1833,6 +1839,7 @@ def process_files_sync(media_files: List[Dict], args: argparse.Namespace, resolv
                             input_path=output_path,
                             provider=args.translate_provider,
                             target_lang=args.translate_target,
+                            source_lang=getattr(args, 'language', 'japanese'),
                             tone=args.translate_tone,
                             api_key=getattr(args, 'translate_api_key', None),
                             model=getattr(args, 'translate_model', None),
@@ -1845,6 +1852,7 @@ def process_files_sync(media_files: List[Dict], args: argparse.Namespace, resolv
                             auto_confirm=getattr(args, 'yes', False),
                             ollama_max_tokens=getattr(args, 'ollama_max_tokens', None),
                             ollama_num_ctx=getattr(args, 'ollama_num_ctx', None),
+                            max_retries=getattr(args, 'translate_max_retries', 3),
                         )
 
                         if translated_path:
@@ -2163,6 +2171,7 @@ def process_files_async(media_files: List[Dict], args: argparse.Namespace, resol
                                     input_path=output_path,
                                     provider=args.translate_provider,
                                     target_lang=args.translate_target,
+                                    source_lang=getattr(args, 'language', 'japanese'),
                                     tone=args.translate_tone,
                                     api_key=getattr(args, 'translate_api_key', None),
                                     model=getattr(args, 'translate_model', None),
@@ -2170,7 +2179,12 @@ def process_files_async(media_files: List[Dict], args: argparse.Namespace, resol
                                     debug=getattr(args, 'debug', False),
                                     extra_context=build_translation_context(args),
                                     n_gpu_layers=getattr(args, 'translate_gpu_layers', -1),
-                                    endpoint=getattr(args, 'translate_endpoint', None)
+                                    endpoint=getattr(args, 'translate_endpoint', None),
+                                    max_retries=getattr(args, 'translate_max_retries', 3),
+                                    ollama_url=getattr(args, 'ollama_url', None),
+                                    auto_confirm=getattr(args, 'yes', False),
+                                    ollama_max_tokens=getattr(args, 'ollama_max_tokens', None),
+                                    ollama_num_ctx=getattr(args, 'ollama_num_ctx', None),
                                 )
 
                                 _oc = _outcome_by_task.get(task.task_id)
@@ -3629,6 +3643,7 @@ def main():
                             input_path=output_path,
                             provider=args.translate_provider,
                             target_lang=args.translate_target,
+                            source_lang=getattr(args, 'language', 'japanese'),
                             tone=args.translate_tone,
                             api_key=getattr(args, 'translate_api_key', None),
                             model=getattr(args, 'translate_model', None),
@@ -3636,7 +3651,12 @@ def main():
                             debug=getattr(args, 'debug', False),
                             extra_context=extra_context,
                             n_gpu_layers=getattr(args, 'translate_gpu_layers', -1),
-                            endpoint=getattr(args, 'translate_endpoint', None)
+                            endpoint=getattr(args, 'translate_endpoint', None),
+                            max_retries=getattr(args, 'translate_max_retries', 3),
+                            ollama_url=getattr(args, 'ollama_url', None),
+                            auto_confirm=getattr(args, 'yes', False),
+                            ollama_max_tokens=getattr(args, 'ollama_max_tokens', None),
+                            ollama_num_ctx=getattr(args, 'ollama_num_ctx', None),
                         )
 
                         if translated_path:
