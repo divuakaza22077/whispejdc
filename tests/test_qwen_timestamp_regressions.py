@@ -1,8 +1,12 @@
 """Model-free regressions for Qwen/ChronosJAV synthetic timing."""
 
+from types import SimpleNamespace
+
+import numpy as np
 import pytest
 
 from whisperjav.modules.subtitle_pipeline.reconstruction import split_frame_to_words
+from whisperjav.modules.subtitle_pipeline.aligners.qwen3 import Qwen3ForcedAlignerAdapter
 
 
 def test_vad_only_synthetic_words_do_not_fill_internal_silence():
@@ -101,3 +105,152 @@ def test_adjacent_regions_merge_no_silence_jump():
     assert words[0]["end"] == pytest.approx(1.5)
     assert words[1]["start"] == pytest.approx(1.5)
     assert words[-1]["end"] == pytest.approx(2.0)
+
+
+# ---------------------------------------------------------------------------
+# D3 regressions: Qwen3 aligner duration bound + strict positive word durations
+# (no model loads — QwenASR is stubbed; real merge_master_with_timestamps runs)
+# ---------------------------------------------------------------------------
+
+
+def make_adapter(durations=None, items=None, epsilon=0.05, master="あいう"):
+    adapter = Qwen3ForcedAlignerAdapter(duration_epsilon=epsilon)
+    items = items if items is not None else [
+        SimpleNamespace(text="あ", start_time=0.0, end_time=0.5),
+        SimpleNamespace(text="い", start_time=0.5, end_time=1.0),
+        SimpleNamespace(text="う", start_time=1.0, end_time=1.5),
+    ]
+    stub = SimpleNamespace(
+        align_standalone=lambda audio_paths, texts, language, audio_durations: [
+            SimpleNamespace(items=items) for _ in texts
+        ]
+    )
+    adapter._asr = stub
+    adapter._loaded = True
+    return adapter
+
+
+def align_one(adapter, durations, master="あいう"):
+    results = adapter.align_batch(
+        audio_paths=[np.zeros(16000, dtype=np.float32)],
+        texts=[master],
+        language="ja",
+        audio_durations=durations,
+    )
+    return results[0]
+
+
+def test_timestamps_beyond_audio_duration_are_rejected():
+    # Last word ends at 2.4 s but the scene audio is only 2.0 s long.
+    items = [
+        SimpleNamespace(text="あ", start_time=0.0, end_time=0.5),
+        SimpleNamespace(text="い", start_time=0.5, end_time=1.0),
+        SimpleNamespace(text="う", start_time=1.0, end_time=2.4),
+    ]
+    result = align_one(make_adapter(items=items), durations=[2.0])
+
+    assert result.metadata["invalid_alignment"] is True
+    assert result.words == []
+    assert result.metadata["duration_valid"] is False
+    assert result.metadata["times_valid"] is True
+
+
+def test_zero_duration_word_is_rejected():
+    # い has start_time == end_time (zero duration) — must be rejected.
+    items = [
+        SimpleNamespace(text="あ", start_time=0.0, end_time=0.5),
+        SimpleNamespace(text="い", start_time=1.0, end_time=1.0),
+        SimpleNamespace(text="う", start_time=1.0, end_time=1.5),
+    ]
+    result = align_one(make_adapter(items=items), durations=[2.0])
+
+    assert result.metadata["invalid_alignment"] is True
+    assert result.words == []
+    assert result.metadata["times_valid"] is False
+
+
+def test_epsilon_boundary_is_accepted():
+    # end 2.02 <= duration 2.0 + default epsilon 0.05 → accepted.
+    items = [
+        SimpleNamespace(text="あ", start_time=0.0, end_time=0.5),
+        SimpleNamespace(text="い", start_time=0.5, end_time=1.0),
+        SimpleNamespace(text="う", start_time=1.0, end_time=2.02),
+    ]
+    result = align_one(make_adapter(items=items), durations=[2.0])
+
+    assert result.words
+    assert "invalid_alignment" not in result.metadata
+
+
+def test_beyond_epsilon_is_rejected():
+    # end 2.06 > duration 2.0 + epsilon 0.05 → rejected.
+    items = [
+        SimpleNamespace(text="あ", start_time=0.0, end_time=0.5),
+        SimpleNamespace(text="い", start_time=0.5, end_time=1.0),
+        SimpleNamespace(text="う", start_time=1.0, end_time=2.06),
+    ]
+    result = align_one(make_adapter(items=items), durations=[2.0])
+
+    assert result.metadata["invalid_alignment"] is True
+    assert result.words == []
+    assert result.metadata["duration_valid"] is False
+
+
+@pytest.mark.parametrize("durations", [None, [None]])
+def test_missing_duration_skips_bound(durations):
+    """Controller ruling: when a scene's duration is unknown (no list, or a
+    None entry), the duration bound is SKIPPED (duration_valid is vacuously
+    True); all other validations still apply. Default items end at 1.5 s and
+    must be accepted even without any duration information."""
+    result = align_one(make_adapter(), durations=durations)
+
+    assert result.words
+    assert "invalid_alignment" not in result.metadata
+
+
+def test_custom_epsilon_is_honored():
+    # epsilon=0.0 → end 2.02 exceeds duration 2.0 exactly → rejected.
+    items = [
+        SimpleNamespace(text="あ", start_time=0.0, end_time=0.5),
+        SimpleNamespace(text="い", start_time=0.5, end_time=1.0),
+        SimpleNamespace(text="う", start_time=1.0, end_time=2.02),
+    ]
+    result = align_one(make_adapter(items=items, epsilon=0.0), durations=[2.0])
+
+    assert result.metadata["invalid_alignment"] is True
+    assert result.words == []
+    assert result.metadata["duration_valid"] is False
+
+
+def test_rejection_metadata_contract():
+    # T4 consumes exactly these keys on rejection — no more, no less.
+    items = [
+        SimpleNamespace(text="あ", start_time=0.0, end_time=0.5),
+        SimpleNamespace(text="い", start_time=0.5, end_time=1.0),
+        SimpleNamespace(text="う", start_time=1.0, end_time=2.4),
+    ]
+    result = align_one(make_adapter(items=items), durations=[2.0])
+
+    assert set(result.metadata.keys()) == {
+        "scene_index",
+        "aligner",
+        "invalid_alignment",
+        "text_match",
+        "times_valid",
+        "duration_valid",
+    }
+    assert result.metadata["scene_index"] == 0
+    assert result.metadata["aligner"] == "qwen3"
+    assert result.metadata["invalid_alignment"] is True
+    assert result.metadata["text_match"] is True
+    assert result.metadata["times_valid"] is True
+    assert result.metadata["duration_valid"] is False
+
+
+def test_valid_alignment_with_duration_still_accepted():
+    # Regression guard: default items (end 1.5) within duration 2.0 → accepted.
+    result = align_one(make_adapter(), durations=[2.0])
+
+    assert result.words
+    assert "invalid_alignment" not in result.metadata
+    assert result.metadata["merged_word_count"] == 3

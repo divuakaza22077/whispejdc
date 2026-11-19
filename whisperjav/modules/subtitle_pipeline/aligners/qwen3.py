@@ -53,6 +53,7 @@ class Qwen3ForcedAlignerAdapter:
         device: str = "auto",
         dtype: str = "auto",
         language: str = "Japanese",
+        duration_epsilon: float = 0.05,
     ):
         """
         Store configuration for deferred aligner construction.
@@ -62,12 +63,17 @@ class Qwen3ForcedAlignerAdapter:
             device: Device ('auto', 'cuda', 'cuda:0', 'cpu').
             dtype: Data type ('auto', 'float16', 'bfloat16', 'float32').
             language: Language for alignment tokenization (canonical name).
+            duration_epsilon: Tolerance in seconds for the audio-duration
+                bound in align_batch(): a word is allowed to end at
+                ``duration + duration_epsilon`` (inclusive).  Adapter-only
+                validation setting — never forwarded to QwenASR.
         """
         self._config = {
             "aligner_id": aligner_id,
             "device": device,
             "dtype": dtype,
             "language": language,
+            "duration_epsilon": duration_epsilon,
         }
         self._asr = None  # QwenASR instance, created in load()
         self._loaded = False
@@ -155,10 +161,26 @@ class Qwen3ForcedAlignerAdapter:
         Calls QwenASR.align_standalone() then merge_master_with_timestamps()
         for each scene to produce word dicts with punctuation-aware timestamps.
 
+        Validation: each scene's merged words must (a) reconstruct the master
+        text, (b) have finite, non-negative, strictly positive-duration
+        (end > start) timestamps with monotonic starts, and (c) when the
+        scene's audio duration is known, end no later than
+        ``duration + duration_epsilon`` (inclusive; epsilon defaults to
+        0.05 s, see __init__).  If the per-scene duration is missing
+        (no ``audio_durations`` kwarg, no entry for the scene, or a None
+        entry), the duration bound is SKIPPED for that scene
+        (``duration_valid`` is vacuously True) — the bound is an additional
+        guard, not a replacement for the other checks.  Rejected scenes get
+        ``words=[]`` and ``invalid_alignment`` metadata so the caller falls
+        back to VAD timing.
+
         Args:
             audio_paths: Paths to audio files (one per scene).
             texts: Pre-cleaned text strings (one per scene).
             language: Language code applied to all scenes.
+            **kwargs: Optional ``audio_durations`` — list of per-scene audio
+                durations in seconds (entries may be None), also forwarded
+                to align_standalone for progress display.
 
         Returns:
             List of AlignmentResults (one per audio file).
@@ -168,7 +190,8 @@ class Qwen3ForcedAlignerAdapter:
 
         from whisperjav.modules.qwen_asr import merge_master_with_timestamps
 
-        # Extract audio durations if provided in kwargs (for progress display)
+        # Extract audio durations if provided in kwargs (progress display
+        # for align_standalone, and the per-scene duration bound below)
         audio_durations = kwargs.get("audio_durations")
 
         # Call the batch aligner
@@ -217,21 +240,34 @@ class Qwen3ForcedAlignerAdapter:
             ]
 
             reconstructed = "".join(word.word for word in words)
+            text_match = _alignment_text_key(reconstructed) == _alignment_text_key(master_text)
             times_valid = all(
                 math.isfinite(word.start)
                 and math.isfinite(word.end)
                 and word.start >= 0.0
-                and word.end >= word.start
+                and word.end > word.start
                 and (i == 0 or word.start >= words[i - 1].start)
                 for i, word in enumerate(words)
             )
-            if _alignment_text_key(reconstructed) != _alignment_text_key(master_text) or not times_valid:
+            # Duration bound: only enforced when this scene's duration is
+            # known (list exists, has an entry at i, entry is not None).
+            # Missing duration → skip the bound (duration_valid stays True).
+            scene_duration = None
+            if audio_durations is not None and i < len(audio_durations):
+                scene_duration = audio_durations[i]
+            duration_valid = scene_duration is None or all(
+                word.end <= scene_duration + self._config["duration_epsilon"]
+                for word in words
+            )
+            if not text_match or not times_valid or not duration_valid:
                 logger.warning(
                     "[Qwen3ForcedAligner] Rejecting invalid alignment for scene %d "
-                    "(text_match=%s, times_valid=%s); caller will fall back to VAD timing",
+                    "(text_match=%s, times_valid=%s, duration_valid=%s); "
+                    "caller will fall back to VAD timing",
                     i,
-                    _alignment_text_key(reconstructed) == _alignment_text_key(master_text),
+                    text_match,
                     times_valid,
+                    duration_valid,
                 )
                 alignment_results.append(
                     AlignmentResult(
@@ -240,9 +276,9 @@ class Qwen3ForcedAlignerAdapter:
                             "scene_index": i,
                             "aligner": "qwen3",
                             "invalid_alignment": True,
-                            "text_match": _alignment_text_key(reconstructed)
-                            == _alignment_text_key(master_text),
+                            "text_match": text_match,
                             "times_valid": times_valid,
+                            "duration_valid": duration_valid,
                         },
                     )
                 )
