@@ -183,14 +183,34 @@ def _clean_translation_text(value: object) -> str:
     """Normalize model text while retaining meaningful subtitle markup."""
     if not isinstance(value, str):
         raise LocalJsonTranslationError("A translation text value was not a string")
+    text = value.replace("\r\n", "\n").replace("\r", "\n")
+    # Parser-artifact tags are never legitimate subtitle content. Drop paired
+    # blocks together with the commentary they wrap (even across lines), then
+    # drop any stray/unpaired artifact tags. Styling markup (<i>, <b>, <u>,
+    # <font ...>) is intentionally left untouched.
+    text = re.sub(
+        r"<(summary|scene|synopsis|translation)\b[^>]*>.*?</\1\s*>",
+        " ",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    text = re.sub(
+        r"</?(?:summary|scene|synopsis|translation)\b[^>]*>",
+        " ",
+        text,
+        flags=re.IGNORECASE,
+    )
     lines = []
-    for line in value.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+    for line in text.split("\n"):
         stripped = line.strip()
         if not stripped or stripped.startswith("```"):
             continue
-        if re.fullmatch(r"(?:translation|original|text)\s*>", stripped, re.IGNORECASE):
-            continue
-        if re.fullmatch(r"</?(?:summary|scene|synopsis|translation)[^>]*>", stripped, re.IGNORECASE):
+        # Label prefixes may precede real dialogue on the same line, so strip
+        # them as prefixes rather than only matching whole marker lines.
+        stripped = re.sub(
+            r"^(?:translation|original|text)\s*>\s*", "", stripped, flags=re.IGNORECASE
+        ).strip()
+        if not stripped:
             continue
         lines.append(stripped)
     result = " ".join(lines).strip()
@@ -511,7 +531,9 @@ def translate_srt_local_json(
             )
         )
 
-    _write_atomic(destination, srt.compose(output_subtitles))
+    # reindex=False keeps the original (possibly non-contiguous) cue numbers;
+    # srt's default reindex=True would renumber them 1..N (defect D5).
+    _write_atomic(destination, srt.compose(output_subtitles, reindex=False))
     if progress_callback:
         progress_callback(f"Wrote {len(output_subtitles)} translated cues to {destination}")
     return destination

@@ -1,5 +1,6 @@
 """Tests for the direct local-LLM JSON SRT translation path."""
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -123,3 +124,101 @@ def test_translate_srt_local_json_preserves_original_timing(monkeypatch, tmp_pat
         "This is explicit dialogue.",
         "It continues.",
     ]
+
+
+def _clean_via_parse(text: str) -> str:
+    """Run one text through the public parse/clean path."""
+    response = json.dumps({"translations": [{"id": 1, "text": text}]})
+    return local_json.parse_batch_response(response, [1])[1]
+
+
+def test_inline_translation_prefix_is_stripped():
+    assert _clean_via_parse("Translation> Come here.") == "Come here."
+
+
+def test_inline_summary_tags_and_content_are_removed():
+    assert _clean_via_parse("Come here. <summary>She moans.</summary>") == "Come here."
+
+
+def test_multiline_summary_block_does_not_leak():
+    text = "<summary>\nscene description\n</summary>\nCome here."
+    assert _clean_via_parse(text) == "Come here."
+
+
+def test_legitimate_italics_are_kept():
+    assert _clean_via_parse("<i>moans</i> Come here.") == "<i>moans</i> Come here."
+
+
+def test_empty_after_cleaning_triggers_retryable_error():
+    try:
+        _clean_via_parse("<summary>only commentary</summary>")
+    except local_json.LocalJsonTranslationError:
+        pass
+    else:
+        raise AssertionError("commentary-only text must raise a retryable error")
+
+
+def test_noncontiguous_cue_ids_and_timestamps_are_preserved(monkeypatch, tmp_path: Path):
+    source = tmp_path / "input.ja.srt"
+    destination = tmp_path / "output.english.srt"
+    source.write_text(
+        "10\n00:00:01,250 --> 00:00:03,750\nこれは露骨な台詞です。\n\n"
+        "20\n00:00:04,000 --> 00:00:05,500\n続きです。\n",
+        encoding="utf-8",
+    )
+
+    def fake_chat(endpoint, *, model, prompt, temperature, top_p, timeout, api_key=None):
+        return '{"translations":[{"id":10,"text":"This is explicit dialogue."},{"id":20,"text":"It continues."}]}'
+
+    monkeypatch.setattr(local_json, "_post_chat_completion", fake_chat)
+
+    local_json.translate_srt_local_json(
+        source,
+        destination,
+        api_base="http://127.0.0.1:1234/v1",
+        model="qwen3-8b-uncensored",
+        max_batch_size=2,
+    )
+
+    translated = list(srt.parse(destination.read_text(encoding="utf-8")))
+    original = list(srt.parse(source.read_text(encoding="utf-8")))
+    assert [item.index for item in translated] == [10, 20]
+    assert [item.start for item in translated] == [item.start for item in original]
+    assert [item.end for item in translated] == [item.end for item in original]
+
+
+def test_written_srt_contains_no_parser_markers(monkeypatch, tmp_path: Path):
+    source = tmp_path / "input.ja.srt"
+    destination = tmp_path / "output.english.srt"
+    source.write_text(
+        "1\n00:00:01,000 --> 00:00:02,000\n来て。\n\n"
+        "2\n00:00:03,000 --> 00:00:04,000\n動かないで。\n",
+        encoding="utf-8",
+    )
+
+    def fake_chat(endpoint, *, model, prompt, temperature, top_p, timeout, api_key=None):
+        return json.dumps(
+            {
+                "translations": [
+                    {"id": 1, "text": "Translation> Come here. <summary>She moans.</summary>"},
+                    {"id": 2, "text": "<scene>bedroom intro</scene> Stay still."},
+                ]
+            }
+        )
+
+    monkeypatch.setattr(local_json, "_post_chat_completion", fake_chat)
+
+    local_json.translate_srt_local_json(
+        source,
+        destination,
+        api_base="http://127.0.0.1:1234/v1",
+        model="qwen3-8b-uncensored",
+        max_batch_size=2,
+    )
+
+    written = destination.read_text(encoding="utf-8")
+    assert "Translation>" not in written
+    assert "<summary" not in written
+    assert "<scene" not in written
+    translated = list(srt.parse(written))
+    assert [item.content for item in translated] == ["Come here.", "Stay still."]
