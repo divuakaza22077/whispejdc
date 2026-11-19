@@ -275,8 +275,16 @@ def split_frame_to_words(
         end: Frame end time in seconds.
         speech_regions: Optional speech intervals inside the frame. When
             supplied, synthetic timestamps are distributed over speech time
-            rather than across intervening silence. The audio frame itself is
-            unchanged; this only affects display timing.
+            rather than across intervening silence. Overlapping and adjacent
+            regions are merged. The audio frame itself is unchanged; this
+            only affects display timing.
+
+            With speech regions, each chunk targets a minimum display
+            duration of 0.2 s. This is best-effort: the extension yields to
+            the next chunk's start (no overlap) and the frame end. The hard
+            invariant is positive duration (end > start) for every chunk
+            whenever total merged speech duration > 0; the 0.2 s target may
+            be shortened by those caps.
 
     Returns:
         List of ``{'word': str, 'start': float, 'end': float}`` dicts.
@@ -309,9 +317,33 @@ def split_frame_to_words(
     intervals.sort()
 
     if intervals:
+        # Merge overlapping AND adjacent (touching) regions so display time
+        # is distributed over true speech, without double-counting overlaps.
+        merged: list[tuple[float, float]] = [intervals[0]]
+        for region_start, region_end in intervals[1:]:
+            prev_start, prev_end = merged[-1]
+            if region_start <= prev_end:
+                merged[-1] = (prev_start, max(prev_end, region_end))
+            else:
+                merged.append((region_start, region_end))
+        intervals = merged
         speech_duration = sum(region_end - region_start for region_start, region_end in intervals)
 
-        def map_speech_offset(offset: float) -> float:
+        def map_chunk_start(offset: float) -> float:
+            # Strict <: an offset exactly equal to a region's cumulative
+            # duration advances to the NEXT region's start, so a chunk
+            # never starts at the end of speech / start of silence.
+            remaining = max(0.0, min(offset, speech_duration))
+            for region_start, region_end in intervals:
+                region_duration = region_end - region_start
+                if remaining < region_duration:
+                    return region_start + remaining
+                remaining -= region_duration
+            return intervals[-1][1]
+
+        def map_chunk_end(offset: float) -> float:
+            # <=: an end offset landing exactly on a region end stays at
+            # that end — it must not jump across silence.
             remaining = max(0.0, min(offset, speech_duration))
             for region_start, region_end in intervals:
                 region_duration = region_end - region_start
@@ -321,16 +353,18 @@ def split_frame_to_words(
             return intervals[-1][1]
 
         if len(chunks) == 1:
-            return [{
-                "word": chunks[0],
-                "start": map_speech_offset(0.0),
-                "end": map_speech_offset(speech_duration),
-            }]
+            single_start = map_chunk_start(0.0)
+            single_end = map_chunk_end(speech_duration)
+            if single_end - single_start < 0.2:
+                single_end = min(single_start + 0.2, float(end))
+            return [{"word": chunks[0], "start": single_start, "end": single_end}]
     else:
         speech_duration = end - start
 
-        def map_speech_offset(offset: float) -> float:
+        def map_chunk_start(offset: float) -> float:
             return start + max(0.0, min(offset, speech_duration))
+
+        map_chunk_end = map_chunk_start
 
         if len(chunks) == 1:
             return [{"word": chunks[0], "start": start, "end": end}]
@@ -342,14 +376,26 @@ def split_frame_to_words(
 
     for i, chunk in enumerate(chunks):
         chunk_duration = speech_duration * (len(chunk) / total_chars)
-        chunk_start = map_speech_offset(speech_cursor)
+        chunk_start = map_chunk_start(speech_cursor)
         if i == len(chunks) - 1:
             # Last chunk: snap to the final speech boundary to avoid float drift
-            chunk_end = map_speech_offset(speech_duration)
+            chunk_end = map_chunk_end(speech_duration)
         else:
-            chunk_end = map_speech_offset(speech_cursor + chunk_duration)
+            chunk_end = map_chunk_end(speech_cursor + chunk_duration)
         words.append({"word": chunk, "start": chunk_start, "end": chunk_end})
         speech_cursor += chunk_duration
+
+    if intervals:
+        # Minimum display duration (best-effort 0.2 s), applied after mapping.
+        # The extension yields to the next chunk's start and the frame end;
+        # positive duration is the invariant (chunk starts strictly increase
+        # and lie below the final speech end, which is <= frame end).
+        for i, word in enumerate(words):
+            if word["end"] - word["start"] < 0.2:
+                cap = float(end)
+                if i < len(words) - 1:
+                    cap = min(cap, words[i + 1]["start"])
+                word["end"] = min(word["start"] + 0.2, cap)
 
     return words
 
