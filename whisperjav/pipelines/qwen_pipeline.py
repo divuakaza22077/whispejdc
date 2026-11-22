@@ -960,6 +960,11 @@ class QwenPipeline(BasePipeline):
         if getattr(self._subtitle_pipeline, "alignment_unavailable", None):
             self.degradations.append(self._subtitle_pipeline.alignment_unavailable)
 
+        # Partial aligner validation failure (D4): some frames kept aligner
+        # timestamps, the rest use speech-region timing; say so in the summary.
+        if getattr(self._subtitle_pipeline, "alignment_partial", None):
+            self.degradations.append(self._subtitle_pipeline.alignment_partial)
+
         # Convert to Phase 6 format: (WhisperResult, scene_idx)
         for idx, (result, _diag) in enumerate(orch_results):
             scene_results.append((result, idx))

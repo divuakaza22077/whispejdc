@@ -118,6 +118,12 @@ class DecoupledSubtitlePipeline:
         # times came from the aligner-free path instead (#436). Reset per file.
         self.alignment_unavailable: Optional[str] = None
 
+        # Set when SOME (not all) frames failed aligner integrity validation:
+        # valid frames keep aligner timestamps, invalid ones get speech-region
+        # synthetic timing in step 9 (D4). Reset per file. Distinct from
+        # alignment_unavailable, which means the whole file ran aligner-free.
+        self.alignment_partial: Optional[str] = None
+
         # Temp files for cleanup
         self._temp_files: list[Path] = []
 
@@ -156,6 +162,7 @@ class DecoupledSubtitlePipeline:
             raise ValueError(f"vad_audio_paths ({len(vad_audio_paths)}) and scene_audio_paths ({n_scenes}) must match")
 
         self.alignment_unavailable = None
+        self.alignment_partial = None
 
         logger.info(
             "[DecoupledPipeline] Processing %d scenes (aligner=%s, step-down=%s%s)",
@@ -659,7 +666,10 @@ class DecoupledSubtitlePipeline:
         )
         step57_start = _time.monotonic()
         scene_alignments: list[list[list[dict[str, Any]]]] = []
-        alignment_invalid = False
+        # D4: track WHICH frames failed validation instead of one global flag —
+        # one invalid frame must not discard every other frame's alignment.
+        invalid_frames: list[tuple[int, int]] = []
+        attempted_frames = 0
 
         # The aligner loads only now, after all text is generated. A failed load
         # (first use with an interrupted model download, out of memory) used to
@@ -699,6 +709,8 @@ class DecoupledSubtitlePipeline:
                         batch_texts.append(text)
                         batch_durations.append(frame.duration)
 
+                attempted_frames += len(batch_indices)
+
                 scene_chars = sum(len(t) for t in texts if t.strip())
                 logger.info(
                     "[DecoupledPipeline] Aligning scene %d/%d (%.1fs audio, %d chars)...",
@@ -720,7 +732,7 @@ class DecoupledSubtitlePipeline:
                         # Unpack results back to per-frame positions
                         for i, frame_idx in enumerate(batch_indices):
                             if batch_results[i].metadata.get("invalid_alignment"):
-                                alignment_invalid = True
+                                invalid_frames.append((scene_idx, frame_idx))
                                 continue
                             word_dicts = [
                                 {
@@ -747,7 +759,7 @@ class DecoupledSubtitlePipeline:
                                     audio_durations=[batch_durations[i]],
                                 )
                                 if align_result.metadata.get("invalid_alignment"):
-                                    alignment_invalid = True
+                                    invalid_frames.append((scene_idx, frame_idx))
                                     continue
                                 word_dicts = [
                                     {
@@ -796,13 +808,25 @@ class DecoupledSubtitlePipeline:
             n_scenes, total_words, elapsed,
         )
 
-        if alignment_invalid:
-            self.alignment_unavailable = (
-                "ForcedAligner returned text/timestamp data that failed integrity validation; "
-                "subtitle times come from speech regions instead; the text is kept"
+        if invalid_frames:
+            # >= guards against a frame recorded twice (batch unpack raised
+            # after an invalid entry, then the per-frame retry re-recorded it).
+            if len(invalid_frames) >= attempted_frames:
+                # Every attempted frame failed — keep the legacy aligner-free
+                # fallback for the whole file (Branch B).
+                self.alignment_unavailable = (
+                    "ForcedAligner returned text/timestamp data that failed integrity validation; "
+                    "subtitle times come from speech regions instead; the text is kept"
+                )
+                logger.warning("[DecoupledPipeline] %s", self.alignment_unavailable)
+                return None
+            # Partial: keep the valid frames' alignments (Branch A). Step 9
+            # fills the invalid frames with speech-region synthetic words.
+            self.alignment_partial = (
+                f"ForcedAligner validation failed for {len(invalid_frames)} of {attempted_frames} frame(s); "
+                "those frames use speech-region timing, the rest keep aligner timestamps; the text is kept"
             )
-            logger.warning("[DecoupledPipeline] %s", self.alignment_unavailable)
-            return None
+            logger.warning("[DecoupledPipeline] %s", self.alignment_partial)
 
         return scene_alignments
 
@@ -877,9 +901,35 @@ class DecoupledSubtitlePipeline:
                 word_count = 0
                 assessment = None
                 recovery_info = None
+                fallback_frames: list[int] = []
 
                 if scene_alignments is not None:
                     # Branch A: Aligned workflow — merge frame-relative → scene-relative
+                    # D4: frames rejected by aligner validation (or failed with an
+                    # exception) kept their text but have empty word lists, which
+                    # the merge/group below would silently skip. Fill them with
+                    # speech-region synthetic words (same lookup as Branch B).
+                    # Empty-TEXT frames legitimately stay empty.
+                    for fi, (frame, text) in enumerate(zip(frames, texts)):
+                        if text.strip() and not scene_alignments[scene_idx][fi]:
+                            frame_regions = None
+                            if frame_speech_regions and scene_idx < len(frame_speech_regions):
+                                scene_frame_regions = frame_speech_regions[scene_idx]
+                                if scene_frame_regions and fi < len(scene_frame_regions):
+                                    frame_regions = scene_frame_regions[fi]
+                            synth = split_frame_to_words(
+                                text,
+                                display_starts[fi],
+                                frame.end,
+                                speech_regions=frame_regions,
+                            )
+                            # synth is scene-relative; Branch A word lists are frame-relative
+                            scene_alignments[scene_idx][fi] = [
+                                {"word": w["word"], "start": w["start"] - frame.start, "end": w["end"] - frame.start}
+                                for w in synth
+                            ]
+                            fallback_frames.append(fi)
+
                     # Resolve regroup mode for Branch A
                     regroup_a = resolve_regroup(self.hardening_config.regroup_mode, is_branch_b=False)
 
@@ -1093,6 +1143,11 @@ class DecoupledSubtitlePipeline:
                     frame_timing=frame_timing,
                 )
                 diagnostics = asdict(scene_diag)
+                if scene_alignments is not None:
+                    # D4 audit trail: which frames got speech-region synthetic
+                    # fill in Branch A. Always present in Branch A (even when
+                    # empty); absent in Branch B (whole scene is synthetic).
+                    diagnostics["alignment_fallback_frames"] = fallback_frames
 
                 # Save diagnostics artifact
                 if self.artifacts_dir:
