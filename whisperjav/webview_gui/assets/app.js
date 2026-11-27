@@ -5965,6 +5965,9 @@ const EnsembleManager = {
             config.translate_actress = translateSettings.actress || null;
             config.translate_plot = translateSettings.plot || null;
             config.translate_endpoint = translateSettings.customEndpoint || null;
+            config.translate_max_batch_size = translateSettings.maxBatchSize ?? 30;
+            config.translate_max_retries = translateSettings.maxRetries ?? 3;
+            config.translate_gpu_layers = translateSettings.gpuLayers ?? -1;
         }
 
         return config;
@@ -7835,7 +7838,11 @@ const TranslateIntegrationManager = {
                 ...this.getSettings(),
                 sourceLanguage: document.getElementById('source-language')?.value || 'japanese'
             };
-            console.log('Translation settings captured:', this.state.capturedSettings);
+            const { apiKey, ...safeSettings } = this.state.capturedSettings;
+            console.log('Translation settings captured:', {
+                ...safeSettings,
+                apiKeyProvided: Boolean(apiKey)
+            });
         } else {
             this.state.capturedSettings = null;
         }
@@ -7894,6 +7901,8 @@ const TranslateIntegrationManager = {
                 plot: fullSettings.plot,
                 sceneThreshold: fullSettings.sceneThreshold,
                 maxBatchSize: fullSettings.maxBatchSize,
+                maxRetries: fullSettings.maxRetries,
+                gpuLayers: fullSettings.gpuLayers,
                 temperature: fullSettings.temperature,
                 topP: fullSettings.topP,
                 customEndpoint: fullSettings.customEndpoint
@@ -8051,6 +8060,8 @@ const TranslationSettingsModal = {
         plot: '',
         sceneThreshold: 60,
         maxBatchSize: 30,
+        maxRetries: 3,
+        gpuLayers: -1,
         temperature: 0.5,
         topP: 0.9,
         customEndpoint: '',
@@ -8136,6 +8147,12 @@ const TranslationSettingsModal = {
         }
     },
 
+    parseFiniteNumber(value, fallback) {
+        if (typeof value === 'string' && value.trim() === '') return fallback;
+        const parsed = Number(value);
+        return Number.isFinite(parsed) ? parsed : fallback;
+    },
+
     async save() {
         // Save settings from form
         this.settings.apiKey = document.getElementById('translationApiKey')?.value || '';
@@ -8145,7 +8162,15 @@ const TranslationSettingsModal = {
         this.settings.actress = document.getElementById('translationActress')?.value || '';
         this.settings.plot = document.getElementById('translationPlot')?.value || '';
         this.settings.sceneThreshold = parseInt(document.getElementById('translationSceneThreshold')?.value) || 60;
-        this.settings.maxBatchSize = parseInt(document.getElementById('translationMaxBatchSize')?.value) || 30;
+        this.settings.maxBatchSize = this.parseFiniteNumber(
+            document.getElementById('translationMaxBatchSize')?.value, 30
+        );
+        this.settings.maxRetries = this.parseFiniteNumber(
+            document.getElementById('translationMaxRetries')?.value, 3
+        );
+        this.settings.gpuLayers = this.parseFiniteNumber(
+            document.getElementById('translationGpuLayers')?.value, -1
+        );
         this.settings.temperature = parseFloat(document.getElementById('translationTemperature')?.value) || 0.5;
         this.settings.topP = parseFloat(document.getElementById('translationTopP')?.value) || 0.9;
         this.settings.customEndpoint = document.getElementById('translationCustomEndpoint')?.value || '';
@@ -8217,6 +8242,8 @@ const TranslationSettingsModal = {
         document.getElementById('translationPlot').value = this.settings.plot;
         document.getElementById('translationSceneThreshold').value = this.settings.sceneThreshold;
         document.getElementById('translationMaxBatchSize').value = this.settings.maxBatchSize;
+        document.getElementById('translationMaxRetries').value = this.settings.maxRetries;
+        document.getElementById('translationGpuLayers').value = this.settings.gpuLayers;
         document.getElementById('translationTemperature').value = this.settings.temperature;
         document.getElementById('translationTopP').value = this.settings.topP;
         document.getElementById('translationCustomEndpoint').value = this.settings.customEndpoint;
@@ -8343,6 +8370,8 @@ const TranslationSettingsModal = {
             plot: this.settings.plot,
             sceneThreshold: this.settings.sceneThreshold,
             maxBatchSize: this.settings.maxBatchSize,
+            maxRetries: this.settings.maxRetries,
+            gpuLayers: this.settings.gpuLayers,
             temperature: this.settings.temperature,
             topP: this.settings.topP,
             customEndpoint: this.settings.customEndpoint,

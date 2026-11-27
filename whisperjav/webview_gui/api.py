@@ -63,6 +63,15 @@ def _compute_default_output_dir() -> Path:
 DEFAULT_OUTPUT = _compute_default_output_dir()
 
 
+def _redact_cli_args_for_display(args: list[str]) -> list[str]:
+    """Return a display-safe argv copy without changing the execution command."""
+    redacted = list(args)
+    for index, arg in enumerate(redacted[:-1]):
+        if arg == "--translate-api-key":
+            redacted[index + 1] = "<redacted>"
+    return redacted
+
+
 class WhisperJAVAPI:
     """
     API class exposed to JavaScript via PyWebView.
@@ -539,7 +548,9 @@ class WhisperJAVAPI:
             def quote_arg(a: str) -> str:
                 return f'"{a}"' if (" " in a or "\t" in a) else a
 
-            cmd_display = "whisperjav.main " + " ".join(quote_arg(a) for a in args)
+            cmd_display = "whisperjav.main " + " ".join(
+                quote_arg(a) for a in _redact_cli_args_for_display(args)
+            )
             self.log_queue.put(f"\n> {cmd_display}\n")
 
             # Start subprocess
@@ -1904,7 +1915,9 @@ class WhisperJAVAPI:
             def quote_arg(a: str) -> str:
                 return f'"{a}"' if (" " in a or "\t" in a) else a
 
-            cmd_display = "whisperjav.main " + " ".join(quote_arg(a) for a in args)
+            cmd_display = "whisperjav.main " + " ".join(
+                quote_arg(a) for a in _redact_cli_args_for_display(args)
+            )
             self.log_queue.put(f"\n> {cmd_display}\n")
 
             # Start subprocess
@@ -3015,7 +3028,9 @@ class WhisperJAVAPI:
             def quote_arg(a: str) -> str:
                 return f'"{a}"' if (" " in a or "\t" in a) else a
 
-            cmd_display = "whisperjav.main " + " ".join(quote_arg(a) for a in args)
+            cmd_display = "whisperjav.main " + " ".join(
+                quote_arg(a) for a in _redact_cli_args_for_display(args)
+            )
             self.log_queue.put(f"\n> {cmd_display}\n")
 
             # Start subprocess
@@ -3454,6 +3469,15 @@ class WhisperJAVAPI:
             if config.get('translate_api_key'):
                 args += ["--translate-api-key", config['translate_api_key']]
 
+            if config.get('translate_max_batch_size') is not None:
+                args += ["--translate-max-batch-size", str(config['translate_max_batch_size'])]
+
+            if config.get('translate_max_retries') is not None:
+                args += ["--translate-max-retries", str(config['translate_max_retries'])]
+
+            if config.get('translate_gpu_layers') is not None:
+                args += ["--translate-gpu-layers", str(config['translate_gpu_layers'])]
+
             if config.get('translate_title'):
                 args += ["--translate-title", config['translate_title']]
 
@@ -3815,6 +3839,8 @@ class WhisperJAVAPI:
                 'plot': backend.get('movie_plot', '') or '',
                 'sceneThreshold': backend.get('scene_threshold', 60),
                 'maxBatchSize': backend.get('max_batch_size', 30),
+                'maxRetries': backend.get('max_retries', 3),
+                'gpuLayers': backend.get('gpu_layers', -1),
                 'temperature': model_params.get('temperature') or 0.5,
                 'topP': model_params.get('top_p') or 0.9,
                 'customEndpoint': backend.get('custom_endpoint', '') or '',
@@ -3904,6 +3930,10 @@ class WhisperJAVAPI:
                 existing['scene_threshold'] = float(settings['sceneThreshold'])
             if 'maxBatchSize' in settings:
                 existing['max_batch_size'] = int(settings['maxBatchSize'])
+            if 'maxRetries' in settings:
+                existing['max_retries'] = int(settings['maxRetries'])
+            if 'gpuLayers' in settings:
+                existing['gpu_layers'] = int(settings['gpuLayers'])
             if 'customEndpoint' in settings:
                 existing['custom_endpoint'] = settings['customEndpoint'] or None
             if 'ollamaUrl' in settings:

@@ -110,11 +110,6 @@ from whisperjav.utils.media_leftovers import (
     temp_dir_conflicts,
     looks_like_whisperjav_leftover,
 )
-from whisperjav.pipelines.faster_pipeline import FasterPipeline
-from whisperjav.pipelines.fast_pipeline import FastPipeline
-from whisperjav.pipelines.fidelity_pipeline import FidelityPipeline
-from whisperjav.pipelines.balanced_pipeline import BalancedPipeline
-from whisperjav.pipelines.kotoba_faster_whisper_pipeline import KotobaFasterWhisperPipeline
 from whisperjav.config.legacy import resolve_legacy_pipeline, resolve_ensemble_config, apply_balanced_vad_defaults
 from whisperjav.utils.model_refresh import DEFAULT_MODEL_REFRESH_AUDIO_MINUTES
 from whisperjav.utils.offline_mode import is_offline, hf_endpoint
@@ -160,6 +155,17 @@ LANGUAGE_CODE_MAP = {
     'chinese': 'zh',
     'english': 'en'
 }
+
+
+def _parse_qwen_params(raw_value: str | None, pass_number: int) -> Any:
+    """Parse --passN-qwen-params identically for runtime and diagnostic dumps."""
+    if not raw_value:
+        return None
+    try:
+        return json.loads(raw_value)
+    except json.JSONDecodeError as exc:
+        logger.error(f"Invalid JSON in --pass{pass_number}-qwen-params: {exc}")
+        sys.exit(1)
 
 
 # Speech-enhancement backends accepted on the CLI.  Kept in step with
@@ -722,6 +728,12 @@ def parse_arguments():
     translation_group.add_argument(
         "--translate-model",
         help="Translation model override. For local provider: llama-8b (default, 6GB VRAM), gemma-9b (best, 8GB VRAM), llama-3b (basic, 3GB VRAM), or 'auto'"
+    )
+    translation_group.add_argument(
+        "--translate-max-batch-size",
+        type=int,
+        default=30,
+        help="Requested translation batch size (default: 30). local-json applies its existing safety cap of 8"
     )
     translation_group.add_argument(
         "--translate-gpu-layers",
@@ -1470,12 +1482,15 @@ def process_files_sync(media_files: List[Dict], args: argparse.Namespace, resolv
         )
         effective_mode = "decoupled"
     elif args.mode == "faster":
+        from whisperjav.pipelines.faster_pipeline import FasterPipeline
         pipeline = FasterPipeline(**pipeline_args)
         effective_mode = args.mode
     elif args.mode == "fast":
+        from whisperjav.pipelines.fast_pipeline import FastPipeline
         pipeline = FastPipeline(**pipeline_args)
         effective_mode = args.mode
     elif args.mode == "balanced":
+        from whisperjav.pipelines.balanced_pipeline import BalancedPipeline
         pipeline = BalancedPipeline(**pipeline_args)
         # #394 per-scene telemetry: on by default, path resolved by the
         # pipeline (raw_subs next to the outputs) unless --asr-telemetry says
@@ -1488,6 +1503,7 @@ def process_files_sync(media_files: List[Dict], args: argparse.Namespace, resolv
         effective_mode = args.mode
     elif args.mode == "kotoba-faster-whisper":
         # Kotoba Faster-Whisper pipeline with scene detection (always on)
+        from whisperjav.pipelines.kotoba_faster_whisper_pipeline import KotobaFasterWhisperPipeline
         scene_method = getattr(args, 'scene_detection_method', None) or 'auditok'
         pipeline = KotobaFasterWhisperPipeline(
             scene_method=scene_method,
@@ -1728,6 +1744,7 @@ def process_files_sync(media_files: List[Dict], args: argparse.Namespace, resolv
         )
         effective_mode = args.mode
     else:  # fidelity
+        from whisperjav.pipelines.fidelity_pipeline import FidelityPipeline
         pipeline = FidelityPipeline(
             **pipeline_args,
             # Fidelity reads this from its kwargs (see FidelityPipeline.__init__).
@@ -1853,6 +1870,7 @@ def process_files_sync(media_files: List[Dict], args: argparse.Namespace, resolv
                             ollama_max_tokens=getattr(args, 'ollama_max_tokens', None),
                             ollama_num_ctx=getattr(args, 'ollama_num_ctx', None),
                             max_retries=getattr(args, 'translate_max_retries', 3),
+                            max_batch_size=getattr(args, 'translate_max_batch_size', 30),
                         )
 
                         if translated_path:
@@ -2181,6 +2199,7 @@ def process_files_async(media_files: List[Dict], args: argparse.Namespace, resol
                                     n_gpu_layers=getattr(args, 'translate_gpu_layers', -1),
                                     endpoint=getattr(args, 'translate_endpoint', None),
                                     max_retries=getattr(args, 'translate_max_retries', 3),
+                                    max_batch_size=getattr(args, 'translate_max_batch_size', 30),
                                     ollama_url=getattr(args, 'ollama_url', None),
                                     auto_confirm=getattr(args, 'yes', False),
                                     ollama_max_tokens=getattr(args, 'ollama_max_tokens', None),
@@ -3004,6 +3023,15 @@ def main():
         import json
         import copy
 
+        # Use the runtime parser here too: malformed Qwen JSON must fail rather
+        # than being serialized as an opaque raw string in diagnostics.
+        dump_pass1_qwen_params = _parse_qwen_params(
+            getattr(args, 'pass1_qwen_params', None), 1
+        )
+        dump_pass2_qwen_params = _parse_qwen_params(
+            getattr(args, 'pass2_qwen_params', None), 2
+        )
+
         # v1.8.13 (#312): Mirror the WhisperProASR firewall
         # (whisper_pro_asr.py:71-77) in the dump output. The legacy resolver
         # always emits silero VAD presets because LEGACY_PIPELINES hardcodes
@@ -3038,6 +3066,22 @@ def main():
             "subs_language": args.subs_language,
             "language_code": language_code,
             "resolved_config": dump_resolved,
+            "translation_config": {
+                "enabled": bool(args.translate),
+                "provider": args.translate_provider,
+                "target_language": args.translate_target,
+                "tone": args.translate_tone,
+                "model": getattr(args, 'translate_model', None) or None,
+                "api_key_provided": bool(getattr(args, 'translate_api_key', None)),
+                "endpoint": getattr(args, 'translate_endpoint', None) or None,
+                "max_batch_size": getattr(args, 'translate_max_batch_size', 30),
+                "max_retries": getattr(args, 'translate_max_retries', 3),
+                "gpu_layers": getattr(args, 'translate_gpu_layers', -1),
+                "stream": bool(getattr(args, 'stream', False)),
+                "title": getattr(args, 'translate_title', None) or None,
+                "actress": getattr(args, 'translate_actress', None) or None,
+                "plot": getattr(args, 'translate_plot', None) or None,
+            },
             "offline_mode": is_offline(),
             "hf_endpoint": hf_endpoint(),
             # True only if HF_ENDPOINT was set BEFORE huggingface_hub was imported,
@@ -3107,6 +3151,7 @@ def main():
                     ),
                     "hf_params_provided": bool(getattr(args, 'pass1_hf_params', None)),
                     "qwen_params_provided": bool(getattr(args, 'pass1_qwen_params', None)),
+                    "qwen_params": dump_pass1_qwen_params,
                     "crispasr_exe": getattr(args, 'crispasr_exe', None),
                     "crispasr_backend": getattr(args, 'crispasr_backend', None),
                     "language": language_code,
@@ -3136,6 +3181,7 @@ def main():
                     ),
                     "hf_params_provided": bool(getattr(args, 'pass2_hf_params', None)),
                     "qwen_params_provided": bool(getattr(args, 'pass2_qwen_params', None)),
+                    "qwen_params": dump_pass2_qwen_params,
                     "language": language_code,
                     "device": args.device,
                     "compute_type": args.compute_type,
@@ -3360,21 +3406,12 @@ def main():
                     sys.exit(1)
 
             # Parse Qwen3-ASR params (for pipeline=qwen)
-            pass1_qwen_params = None
-            if getattr(args, 'pass1_qwen_params', None):
-                try:
-                    pass1_qwen_params = json.loads(args.pass1_qwen_params)
-                except json.JSONDecodeError as e:
-                    logger.error(f"Invalid JSON in --pass1-qwen-params: {e}")
-                    sys.exit(1)
-
-            pass2_qwen_params = None
-            if getattr(args, 'pass2_qwen_params', None):
-                try:
-                    pass2_qwen_params = json.loads(args.pass2_qwen_params)
-                except json.JSONDecodeError as e:
-                    logger.error(f"Invalid JSON in --pass2-qwen-params: {e}")
-                    sys.exit(1)
+            pass1_qwen_params = _parse_qwen_params(
+                getattr(args, 'pass1_qwen_params', None), 1
+            )
+            pass2_qwen_params = _parse_qwen_params(
+                getattr(args, 'pass2_qwen_params', None), 2
+            )
 
             # Build pass configurations
             # Full Configuration Snapshot approach:
@@ -3653,6 +3690,7 @@ def main():
                             n_gpu_layers=getattr(args, 'translate_gpu_layers', -1),
                             endpoint=getattr(args, 'translate_endpoint', None),
                             max_retries=getattr(args, 'translate_max_retries', 3),
+                            max_batch_size=getattr(args, 'translate_max_batch_size', 30),
                             ollama_url=getattr(args, 'ollama_url', None),
                             auto_confirm=getattr(args, 'yes', False),
                             ollama_max_tokens=getattr(args, 'ollama_max_tokens', None),
