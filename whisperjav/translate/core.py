@@ -2,6 +2,7 @@
 Core translation logic - PySubtrans wrapper.
 """
 
+import hashlib
 import os
 import re
 import sys
@@ -240,32 +241,59 @@ def target_language_name(target_lang: str) -> str:
     return name[:1].upper() + name[1:] if name else "the target language"
 
 
-def write_shared_text(path, text: str) -> str:
-    """Write a temp file that other runs may be reading, and return the path to use.
+def shared_text_path(path, text: str) -> Path:
+    """Return a content-specific path so one name always holds one text."""
+    path = Path(path)
+    digest = hashlib.sha1(text.encode("utf-8")).hexdigest()[:8]
+    return path.with_name(f"{path.stem}_{digest}{path.suffix}")
 
-    Two translations of the same tone at the same moment share these files (review
-    finding, 2026-10-06). Rewriting one while another run reads it could hand that
-    run an empty file; on Windows a file another run has open cannot be replaced at
-    all. So: a file that already holds this text is left alone (the usual case:
-    same tone, same bundled text); otherwise the text goes to a private temp file
-    that is swapped in, and if the swap is refused the private file is used instead.
+
+def _read_as_written(path: Path):
+    """Read UTF-8 text without newline translation so CRLF compares exactly."""
+    try:
+        with open(path, encoding="utf-8", newline="") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def write_shared_text(path, text: str) -> str:
+    """Write a shared instruction file without Windows replace/open races.
+
+    The filename carries a content hash, so a shared name is never replaced by a
+    different text. ``os.rename`` publishes the private file without overwriting an
+    existing file on Windows; elsewhere it atomically replaces only the same name.
+    Reads disable newline translation so CRLF text compares exactly. If another
+    writer wins the same-text race, discard the private copy. A readable different
+    body (hash collision or manual edit) is replaced; if the shared file remains
+    unreadable, return the private copy for this run instead.
     """
     import tempfile
-    path = Path(path)
-    try:
-        if path.read_text(encoding="utf-8") == text:
-            return str(path)
-    except OSError:
-        pass
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=path.stem + "_", suffix=path.suffix, dir=str(path.parent))
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
+    shared = shared_text_path(path, text)
+    if _read_as_written(shared) == text:
+        return str(shared)
+    shared.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=shared.stem + "_", suffix=shared.suffix, dir=str(shared.parent))
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
         f.write(text)
     try:
-        os.replace(tmp, path)
-        return str(path)
+        os.rename(tmp, shared)
+        return str(shared)
     except OSError:
-        return tmp          # the shared file is in use; this run reads its own copy
+        current = _read_as_written(shared)
+        if current == text:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            return str(shared)
+        if current is not None:
+            try:
+                os.replace(tmp, shared)
+                return str(shared)
+            except OSError:
+                pass
+        return tmp          # the shared file is unreadable; this run reads its own copy
 
 
 def fill_target_language(instruction_file, target_lang: str) -> str:
