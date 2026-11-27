@@ -397,8 +397,14 @@ def translate_with_config(
                 file=sys.stderr,
             )
             n_ctx = ollama_num_ctx or 8192
+            json_prompt_budget = max(1024, int(n_ctx) - 2048)
+            json_cache_path = resolved_output_path.with_name(
+                resolved_output_path.name + ".cache.json"
+            )
             json_batch_size = min(max(1, int(resolved_max_batch_size)), 8)
             json_temperature = 0.1 if temperature is None else float(temperature)
+            print(f"[SERVICE]   JSON prompt budget: {json_prompt_budget} tokens", file=sys.stderr)
+            print(f"[SERVICE]   Translation cache: {json_cache_path}", file=sys.stderr)
             if json_batch_size != resolved_max_batch_size:
                 print(
                     f"[SERVICE]   JSON batch size capped at {json_batch_size} "
@@ -436,10 +442,12 @@ def translate_with_config(
                     target_lang=target_lang,
                     tone=tone,
                     max_batch_size=json_batch_size,
+                    max_prompt_tokens=json_prompt_budget,
                     temperature=json_temperature,
                     top_p=provider_options.get('top_p', 0.9),
                     max_retries=max_retries,
                     instruction_file=resolved_instruction_file,
+                    cache_path=json_cache_path,
                     api_key=resolved_api_key or None,
                     extra_context=extra_context,
                     progress_callback=progress_callback,

@@ -14,9 +14,12 @@ or moral commentary is allowed when translating source content.
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import re
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable
@@ -28,6 +31,10 @@ import srt
 
 class LocalJsonTranslationError(RuntimeError):
     """Raised when a local model cannot satisfy the translation contract."""
+
+
+class LocalJsonTransientError(LocalJsonTranslationError):
+    """Raised for transport failures that may succeed on a later attempt."""
 
 
 LOCAL_TRANSLATION_SCHEMA = {
@@ -49,6 +56,46 @@ LOCAL_TRANSLATION_SCHEMA = {
     "required": ["translations"],
     "additionalProperties": False,
 }
+
+
+def translation_schema(expected_count: int) -> dict:
+    """Return a fresh schema that requires exactly ``expected_count`` items."""
+    schema = copy.deepcopy(LOCAL_TRANSLATION_SCHEMA)
+    translations = schema["properties"]["translations"]
+    translations["minItems"] = int(expected_count)
+    translations["maxItems"] = int(expected_count)
+    return schema
+
+
+def _is_cjk_token_character(char: str) -> bool:
+    """Cover Han, kana, and Hangul blocks without importing a tokenizer."""
+    value = ord(char)
+    return any(
+        start <= value <= end
+        for start, end in (
+            (0x1100, 0x11FF),
+            (0x2E80, 0x2FFF),
+            (0x3040, 0x30FF),
+            (0x3130, 0x318F),
+            (0x31F0, 0x31FF),
+            (0x3400, 0x4DBF),
+            (0x4E00, 0x9FFF),
+            (0xA960, 0xA97F),
+            (0xAC00, 0xD7AF),
+            (0xD7B0, 0xD7FF),
+            (0xF900, 0xFAFF),
+            (0xFF66, 0xFF9D),
+            (0x20000, 0x2FA1F),
+            (0x30000, 0x323AF),
+        )
+    )
+
+
+def estimate_prompt_tokens(prompt: str) -> int:
+    """Conservatively estimate prompt tokens using the fixed T6 heuristic."""
+    cjk_count = sum(_is_cjk_token_character(char) for char in prompt)
+    other_count = len(prompt) - cjk_count
+    return 32 + cjk_count + (other_count + 3) // 4
 
 
 @dataclass(frozen=True)
@@ -209,16 +256,16 @@ def _clean_translation_text(value: object) -> str:
         text,
         flags=re.IGNORECASE,
     )
+    # Label tokens can survive midway through a line after an artifact block is
+    # removed. The left boundary prevents stripping a longer word such as
+    # ``preTranslation>``.
+    text = re.sub(r"(?<!\w)(?:translation|original|text)\s*>\s*", "", text, flags=re.IGNORECASE)
     lines = []
     for line in text.split("\n"):
         stripped = line.strip()
         if not stripped or stripped.startswith("```"):
             continue
-        # Label prefixes may precede real dialogue on the same line, so strip
-        # them as prefixes rather than only matching whole marker lines.
-        stripped = re.sub(
-            r"^(?:translation|original|text)\s*>\s*", "", stripped, flags=re.IGNORECASE
-        ).strip()
+        stripped = re.sub(r"[ \t]+", " ", stripped).strip()
         if not stripped:
             continue
         lines.append(stripped)
@@ -267,6 +314,129 @@ def parse_batch_response(content: str, expected_ids: Iterable[int]) -> dict[int,
     return result
 
 
+def _visible_translation_text(value: object) -> str:
+    """Remove markup and normalize whitespace for review heuristics only."""
+    text = str(value or "")
+    return " ".join(re.sub(r"<[^>]*>", "", text).split())
+
+
+def _contains_japanese(text: str) -> bool:
+    for char in text:
+        value = ord(char)
+        if (
+            0x3040 <= value <= 0x30FF
+            or 0x31F0 <= value <= 0x31FF
+            or 0x3400 <= value <= 0x4DBF
+            or 0x4E00 <= value <= 0x9FFF
+            or 0xF900 <= value <= 0xFAFF
+            or 0x20000 <= value <= 0x2FA1F
+            or 0x30000 <= value <= 0x323AF
+        ):
+            return True
+    return False
+
+
+def _has_repeated_phrase(text: str) -> bool:
+    words = re.findall(r"\w+", text.casefold())
+    for width in range(1, 4):
+        for start in range(len(words) - 4 * width + 1):
+            phrase = words[start : start + width]
+            if all(
+                words[start + offset * width : start + (offset + 1) * width] == phrase
+                for offset in range(1, 4)
+            ):
+                return True
+    return False
+
+
+def detect_translation_flags(
+    source_text: str,
+    translated_text: str,
+    *,
+    source_lang: str,
+    target_lang: str,
+) -> list[str]:
+    """Return conservative faithfulness signals; never reject a translation."""
+    source = _visible_translation_text(source_text)
+    translation = _visible_translation_text(translated_text)
+    flags: list[str] = []
+    if not translation:
+        flags.append("empty")
+    if target_lang.strip().casefold() != "japanese" and _contains_japanese(translation):
+        flags.append("residual_japanese")
+    if source:
+        ratio = len(translation) / len(source)
+        if ratio < 0.20:
+            flags.append("length_ratio_low")
+        if ratio > 4.0:
+            flags.append("length_ratio_high")
+    if _has_repeated_phrase(translation):
+        flags.append("repetition")
+    if (
+        source_lang.strip().casefold() != target_lang.strip().casefold()
+        and source.casefold() == translation.casefold()
+    ):
+        flags.append("untranslated")
+    return flags
+
+
+def _translation_cache_key(
+    subtitle: srt.Subtitle,
+    *,
+    model: str,
+    source_lang: str,
+    target_lang: str,
+    tone: str,
+    instruction_text: str | None,
+    extra_context: str | None,
+) -> str:
+    """Hash translation inputs while deliberately excluding cue ID and timing."""
+    canonical = json.dumps(
+        {
+            "source": subtitle.content,
+            "model": model,
+            "source_lang": source_lang,
+            "target_lang": target_lang,
+            "tone": tone,
+            "instruction_text": instruction_text or "",
+            "extra_context": extra_context or "",
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha1(canonical.encode("utf-8")).hexdigest()
+
+
+def _load_translation_cache(
+    path: Path | None,
+    progress_callback: Callable[[str], None] | None,
+) -> dict[str, str]:
+    if path is None:
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        if progress_callback:
+            progress_callback(f"Warning: ignoring unreadable translation cache {path}: {exc}")
+        return {}
+
+    entries = payload.get("entries") if isinstance(payload, dict) else None
+    if (
+        not isinstance(payload, dict)
+        or type(payload.get("version")) is not int
+        or payload["version"] != 1
+        or not isinstance(entries, dict)
+        or any(not isinstance(key, str) or not isinstance(value, str) for key, value in entries.items())
+    ):
+        if progress_callback:
+            progress_callback(f"Warning: ignoring invalid translation cache {path}")
+        return {}
+    return dict(entries)
+
+
 def _post_chat_completion(
     endpoint: str,
     *,
@@ -276,6 +446,7 @@ def _post_chat_completion(
     top_p: float,
     timeout: int,
     api_key: str | None = None,
+    expected_count: int | None = None,
 ) -> str:
     """Call a local OpenAI-compatible chat endpoint without extra dependencies."""
     payload = {
@@ -298,13 +469,18 @@ def _post_chat_completion(
         # server builds that ignore response_format.
         "response_format": {
             "type": "json_object",
-            "schema": LOCAL_TRANSLATION_SCHEMA,
+            "schema": (
+                translation_schema(expected_count)
+                if expected_count is not None
+                else LOCAL_TRANSLATION_SCHEMA
+            ),
         },
     }
     if "qwen3" in (model or "").lower():
         # Qwen3 supports a /no_think soft switch. Reasoning text is harmful to
         # a strict JSON contract and unnecessary for line-by-line translation.
         payload["messages"][1]["content"] = "/no_think\n" + payload["messages"][1]["content"]
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -319,11 +495,14 @@ def _post_chat_completion(
             body = response.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:500]
-        raise LocalJsonTranslationError(
-            f"Local chat server returned HTTP {exc.code}: {detail}"
-        ) from exc
+        error_type = (
+            LocalJsonTransientError
+            if exc.code in (408, 429) or 500 <= exc.code < 600
+            else LocalJsonTranslationError
+        )
+        raise error_type(f"Local chat server returned HTTP {exc.code}: {detail}") from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise LocalJsonTranslationError(f"Local chat request failed: {exc}") from exc
+        raise LocalJsonTransientError(f"Local chat request failed: {exc}") from exc
 
     try:
         data = json.loads(body)
@@ -368,6 +547,14 @@ def _write_atomic(path: Path, content: str) -> None:
         raise
 
 
+def _write_translation_cache(path: Path, entries: dict[str, str]) -> None:
+    """Atomically persist completed translations for interruption-safe resume."""
+    _write_atomic(
+        path,
+        json.dumps({"version": 1, "entries": entries}, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+    )
+
+
 def _single_cue_prompt(
     subtitle: srt.Subtitle,
     *,
@@ -388,6 +575,81 @@ def _single_cue_prompt(
     )
 
 
+def _fit_batch_prompts(
+    batch: LocalJsonBatch,
+    *,
+    source_lang: str,
+    target_lang: str,
+    tone: str,
+    extra_context: str | None,
+    instruction_text: str | None,
+    max_prompt_tokens: int,
+    suffix: str = "",
+) -> list[tuple[LocalJsonBatch, str]]:
+    """Fit full context first, then no context, then recursively halve cues."""
+    prompt = build_batch_prompt(
+        batch,
+        source_lang=source_lang,
+        target_lang=target_lang,
+        tone=tone,
+        extra_context=extra_context,
+        instruction_text=instruction_text,
+    ) + suffix
+    if estimate_prompt_tokens(prompt) <= max_prompt_tokens:
+        return [(batch, prompt)]
+
+    if batch.context_before or batch.context_after:
+        batch = LocalJsonBatch(batch.subtitles)
+        prompt = build_batch_prompt(
+            batch,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            tone=tone,
+            extra_context=extra_context,
+            instruction_text=instruction_text,
+        ) + suffix
+        if estimate_prompt_tokens(prompt) <= max_prompt_tokens:
+            return [(batch, prompt)]
+
+    if len(batch.subtitles) > 1:
+        midpoint = len(batch.subtitles) // 2
+        fits: list[tuple[LocalJsonBatch, str]] = []
+        for subtitles in (batch.subtitles[:midpoint], batch.subtitles[midpoint:]):
+            fits.extend(
+                _fit_batch_prompts(
+                    LocalJsonBatch(subtitles),
+                    source_lang=source_lang,
+                    target_lang=target_lang,
+                    tone=tone,
+                    extra_context=extra_context,
+                    instruction_text=instruction_text,
+                    max_prompt_tokens=max_prompt_tokens,
+                    suffix=suffix,
+                )
+            )
+        return fits
+
+    # A corrective suffix is optional. If it alone would overflow a one-cue
+    # prompt, retry the already-fitted base prompt rather than truncating text.
+    if suffix:
+        base_prompt = build_batch_prompt(
+            batch,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            tone=tone,
+            extra_context=extra_context,
+            instruction_text=instruction_text,
+        )
+        if estimate_prompt_tokens(base_prompt) <= max_prompt_tokens:
+            return [(batch, base_prompt)]
+
+    cue_id = batch.subtitles[0].index
+    raise LocalJsonTranslationError(
+        f"Cue {cue_id} exceeds the prompt token budget ({max_prompt_tokens}) "
+        "even without surrounding context"
+    )
+
+
 def translate_srt_local_json(
     input_path: str | Path,
     output_path: str | Path,
@@ -398,12 +660,15 @@ def translate_srt_local_json(
     target_lang: str = "english",
     tone: str = "standard",
     max_batch_size: int = 8,
+    max_prompt_tokens: int = 6000,
     temperature: float = 0.1,
     top_p: float = 0.9,
     timeout: int = 900,
     max_retries: int = 2,
+    retry_backoff: float = 0.5,
     extra_context: str | None = None,
     instruction_file: str | Path | None = None,
+    cache_path: str | Path | None = None,
     api_key: str | None = None,
     progress_callback: Callable[[str], None] | None = None,
 ) -> Path:
@@ -411,7 +676,8 @@ def translate_srt_local_json(
 
     The model is called for text only.  The original cue index, start time, and
     end time are copied directly into the output, which makes this method safe
-    for ASR output whose timings are already trusted.
+    for ASR output whose timings are already trusted.  Optional cache and flag
+    sidecars never change the return type.
     """
     source_path = Path(input_path)
     destination = Path(output_path)
@@ -431,27 +697,113 @@ def translate_srt_local_json(
             raise FileNotFoundError(f"Instruction file not found: {instruction_path}")
         instruction_text = instruction_path.read_text(encoding="utf-8")
         instruction_text = instruction_text.replace("{LANG}", target_lang.title())
-    translated: dict[int, str] = {}
-    batches = _make_batches(subtitles, max_batch_size=max_batch_size)
 
+    max_prompt_tokens = int(max_prompt_tokens)
+    retry_backoff = max(0.0, float(retry_backoff))
+    total_attempts = max(1, int(max_retries) + 1)
+    batches = _make_batches(subtitles, max_batch_size=max_batch_size)
+    cache_file = Path(cache_path) if cache_path is not None else None
+    cache = _load_translation_cache(cache_file, progress_callback)
+
+    def cache_key(subtitle: srt.Subtitle) -> str:
+        return _translation_cache_key(
+            subtitle,
+            model=model,
+            source_lang=source_lang,
+            target_lang=target_lang,
+            tone=tone,
+            instruction_text=instruction_text,
+            extra_context=extra_context,
+        )
+
+    translated: dict[int, str] = {}
+    for subtitle in subtitles:
+        key = cache_key(subtitle)
+        if key in cache:
+            translated[subtitle.index] = cache[key]
+
+    # Form the normal batches before filtering so each remaining request keeps
+    # its original read-only context window, including any cached context cues.
+    filtered_batches: list[tuple[int, LocalJsonBatch]] = []
     for batch_number, batch in enumerate(batches, start=1):
-        expected_ids = [subtitle.index for subtitle in batch.subtitles]
-        prompt = build_batch_prompt(
-            batch,
+        remaining = tuple(subtitle for subtitle in batch.subtitles if cache_key(subtitle) not in cache)
+        if remaining:
+            filtered_batches.append(
+                (batch_number, LocalJsonBatch(remaining, batch.context_before, batch.context_after))
+            )
+
+    def record(cues: tuple[srt.Subtitle, ...], result: dict[int, str]) -> None:
+        for subtitle in cues:
+            translated[subtitle.index] = result[subtitle.index]
+            if cache_file is not None:
+                cache[cache_key(subtitle)] = result[subtitle.index]
+        if cache_file is not None:
+            _write_translation_cache(cache_file, cache)
+
+    def sleep_before_retry(error: Exception, attempt: int) -> None:
+        if isinstance(error, LocalJsonTransientError) and retry_backoff > 0:
+            time.sleep(min(8.0, retry_backoff * 2**attempt))
+
+    def repair_cue(subtitle: srt.Subtitle) -> None:
+        fitted = _fit_batch_prompts(
+            LocalJsonBatch((subtitle,)),
             source_lang=source_lang,
             target_lang=target_lang,
             tone=tone,
             extra_context=extra_context,
             instruction_text=instruction_text,
+            max_prompt_tokens=max_prompt_tokens,
         )
-        parsed: dict[int, str] | None = None
-        last_error: Exception | None = None
+        single_batch, single_prompt = fitted[0]
+        last_error: LocalJsonTranslationError | None = None
+        for attempt in range(total_attempts):
+            try:
+                response = _post_chat_completion(
+                    endpoint,
+                    model=model,
+                    prompt=single_prompt,
+                    temperature=temperature,
+                    top_p=top_p,
+                    timeout=timeout,
+                    api_key=api_key,
+                    expected_count=1,
+                )
+                single_result = parse_batch_response(response, [subtitle.index])
+                record(single_batch.subtitles, single_result)
+                return
+            except LocalJsonTranslationError as exc:
+                last_error = exc
+                if attempt + 1 < total_attempts:
+                    sleep_before_retry(exc, attempt)
+                    fitted = _fit_batch_prompts(
+                        single_batch,
+                        source_lang=source_lang,
+                        target_lang=target_lang,
+                        tone=tone,
+                        extra_context=extra_context,
+                        instruction_text=instruction_text,
+                        max_prompt_tokens=max_prompt_tokens,
+                        suffix="\nReturn only one valid JSON translation object.",
+                    )
+                    single_batch, single_prompt = fitted[0]
+        raise LocalJsonTranslationError(
+            f"Could not translate cue {subtitle.index}: {last_error}"
+        ) from last_error
 
-        for attempt in range(max(1, int(max_retries) + 1)):
+    def translate_batch(
+        batch: LocalJsonBatch,
+        prompt: str,
+        batch_number: int,
+        attempts_left: int,
+        attempt_offset: int = 0,
+    ) -> None:
+        for attempt in range(attempts_left):
+            global_attempt = attempt_offset + attempt
+            expected_ids = [subtitle.index for subtitle in batch.subtitles]
             if progress_callback:
                 progress_callback(
                     f"Translating batch {batch_number}/{len(batches)} "
-                    f"(attempt {attempt + 1})"
+                    f"(attempt {global_attempt + 1})"
                 )
             try:
                 response = _post_chat_completion(
@@ -462,68 +814,65 @@ def translate_srt_local_json(
                     top_p=top_p,
                     timeout=timeout,
                     api_key=api_key,
+                    expected_count=len(expected_ids),
                 )
                 parsed = parse_batch_response(response, expected_ids)
-                break
+                record(batch.subtitles, parsed)
+                return
             except LocalJsonTranslationError as exc:
-                last_error = exc
-                prompt = (
-                    build_batch_prompt(
+                if global_attempt + 1 < total_attempts:
+                    sleep_before_retry(exc, global_attempt)
+                    corrective = _fit_batch_prompts(
                         batch,
                         source_lang=source_lang,
                         target_lang=target_lang,
                         tone=tone,
                         extra_context=extra_context,
                         instruction_text=instruction_text,
+                        max_prompt_tokens=max_prompt_tokens,
+                        suffix=(
+                            "\nYour previous response failed validation. Return only the JSON object "
+                            "with every requested ID exactly once; do not include fences or commentary."
+                        ),
                     )
-                    + "\nYour previous response failed validation. Return only the JSON object "
-                    "with every requested ID exactly once; do not include fences or commentary."
-                )
+                    if len(corrective) > 1:
+                        for child_batch, child_prompt in corrective:
+                            translate_batch(
+                                child_batch,
+                                child_prompt,
+                                batch_number,
+                                attempts_left - attempt - 1,
+                                global_attempt + 1,
+                            )
+                        return
+                    batch, prompt = corrective[0]
 
-        if parsed is None:
-            # A slow, one-cue retry is preferable to losing a whole batch. It
-            # also gives a local model a much smaller generation problem when a
-            # long or unusually explicit cue confused the batch response.
-            for subtitle in batch.subtitles:
-                single_prompt = _single_cue_prompt(
-                    subtitle,
-                    source_lang=source_lang,
-                    target_lang=target_lang,
-                    tone=tone,
-                    extra_context=extra_context,
-                    instruction_text=instruction_text,
-                )
-                single_result: dict[int, str] | None = None
-                for _attempt in range(max(1, int(max_retries) + 1)):
-                    try:
-                        response = _post_chat_completion(
-                            endpoint,
-                            model=model,
-                            prompt=single_prompt,
-                            temperature=temperature,
-                            top_p=top_p,
-                            timeout=timeout,
-                            api_key=api_key,
-                        )
-                        single_result = parse_batch_response(response, [subtitle.index])
-                        break
-                    except LocalJsonTranslationError as exc:
-                        last_error = exc
-                        single_prompt = _single_cue_prompt(
-                            subtitle,
-                            source_lang=source_lang,
-                            target_lang=target_lang,
-                            tone=tone,
-                            extra_context=extra_context,
-                            instruction_text=instruction_text,
-                        ) + "\nReturn only one valid JSON translation object."
-                if single_result is None:
-                    raise LocalJsonTranslationError(
-                        f"Could not translate cue {subtitle.index}: {last_error}"
-                    ) from last_error
-                translated.update(single_result)
-        else:
-            translated.update(parsed)
+        # Preserve the existing batch-retry then single-cue-repair ladder.
+        for subtitle in batch.subtitles:
+            repair_cue(subtitle)
+
+    # Fit every uncached batch before the first HTTP call. An impossible single
+    # cue therefore fails clearly without partially translating the file.
+    fitted_work: list[tuple[int, LocalJsonBatch, str]] = []
+    for batch_number, batch in filtered_batches:
+        fitted_work.extend(
+            (
+                batch_number,
+                fitted_batch,
+                prompt,
+            )
+            for fitted_batch, prompt in _fit_batch_prompts(
+                batch,
+                source_lang=source_lang,
+                target_lang=target_lang,
+                tone=tone,
+                extra_context=extra_context,
+                instruction_text=instruction_text,
+                max_prompt_tokens=max_prompt_tokens,
+            )
+        )
+    for batch_number, batch, prompt in fitted_work:
+        translate_batch(batch, prompt, batch_number, total_attempts)
 
     output_subtitles = []
     for subtitle in subtitles:
@@ -545,6 +894,39 @@ def translate_srt_local_json(
     # reindex=False keeps the original (possibly non-contiguous) cue numbers;
     # srt's default reindex=True would renumber them 1..N (defect D5).
     _write_atomic(destination, srt.compose(output_subtitles, reindex=False))
+
+    flagged_cues = []
+    for source_subtitle, output_subtitle in zip(subtitles, output_subtitles):
+        flags = detect_translation_flags(
+            source_subtitle.content,
+            output_subtitle.content,
+            source_lang=source_lang,
+            target_lang=target_lang,
+        )
+        if flags:
+            flagged_cues.append(
+                {
+                    "id": source_subtitle.index,
+                    "source": source_subtitle.content,
+                    "translation": output_subtitle.content,
+                    "flags": flags,
+                }
+            )
+    report_path = destination.with_name(destination.name + ".flags.json")
+    if flagged_cues:
+        report = {
+            "version": 1,
+            "model": model,
+            "source_lang": source_lang,
+            "target_lang": target_lang,
+            "flagged_cues": flagged_cues,
+        }
+        _write_atomic(report_path, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        if progress_callback:
+            progress_callback(f"Flagged {len(flagged_cues)} cues for review; report: {report_path}")
+    else:
+        report_path.unlink(missing_ok=True)
+
     if progress_callback:
         progress_callback(f"Wrote {len(output_subtitles)} translated cues to {destination}")
     return destination

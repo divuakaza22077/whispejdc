@@ -96,7 +96,7 @@ def test_translate_srt_local_json_preserves_original_timing(monkeypatch, tmp_pat
     instruction = tmp_path / "instructions.txt"
     instruction.write_text("Use direct adult vocabulary.", encoding="utf-8")
 
-    def fake_chat(endpoint, *, model, prompt, temperature, top_p, timeout, api_key=None):
+    def fake_chat(endpoint, *, model, prompt, temperature, top_p, timeout, api_key=None, expected_count=None):
         assert endpoint.endswith("/v1/chat/completions")
         assert "explicit sexual language" in prompt
         assert "Use direct adult vocabulary." in prompt
@@ -181,10 +181,20 @@ def test_unpaired_opening_tag_with_attributes_and_case_is_consumed():
 
 
 def test_unpaired_closing_tag_removes_only_the_tag():
-    result = _clean_via_parse("Hello </summary> world")
-    assert "</summary>" not in result
-    # Whitespace-agnostic: double-space collapse is a deferred minor finding.
-    assert " ".join(result.split()) == "Hello world"
+    assert _clean_via_parse("Hello </summary> world") == "Hello world"
+
+
+def test_midline_prefix_after_removed_block_is_stripped():
+    assert _clean_via_parse("Hello <summary>x</summary> Translation> world") == "Hello world"
+
+
+def test_label_tokens_are_stripped_anywhere_but_not_inside_words():
+    assert _clean_via_parse("Hello Translation> world Original> again Text> now") == "Hello world again now"
+    assert _clean_via_parse("preTranslation> remains") == "preTranslation> remains"
+
+
+def test_spaces_and_tabs_collapse_without_flattening_dialogue_lines():
+    assert _clean_via_parse("  Hello\t\tworld  \n  Next   line\t") == "Hello world\nNext line"
 
 
 def test_styling_tags_survive_unpaired_artifact_cleanup():
@@ -200,7 +210,7 @@ def test_noncontiguous_cue_ids_and_timestamps_are_preserved(monkeypatch, tmp_pat
         encoding="utf-8",
     )
 
-    def fake_chat(endpoint, *, model, prompt, temperature, top_p, timeout, api_key=None):
+    def fake_chat(endpoint, *, model, prompt, temperature, top_p, timeout, api_key=None, expected_count=None):
         return '{"translations":[{"id":10,"text":"This is explicit dialogue."},{"id":20,"text":"It continues."}]}'
 
     monkeypatch.setattr(local_json, "_post_chat_completion", fake_chat)
@@ -229,7 +239,7 @@ def test_written_srt_contains_no_parser_markers(monkeypatch, tmp_path: Path):
         encoding="utf-8",
     )
 
-    def fake_chat(endpoint, *, model, prompt, temperature, top_p, timeout, api_key=None):
+    def fake_chat(endpoint, *, model, prompt, temperature, top_p, timeout, api_key=None, expected_count=None):
         return json.dumps(
             {
                 "translations": [
