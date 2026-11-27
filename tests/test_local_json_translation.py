@@ -193,6 +193,10 @@ def test_label_tokens_are_stripped_anywhere_but_not_inside_words():
     assert _clean_via_parse("preTranslation> remains") == "preTranslation> remains"
 
 
+def test_anywhere_label_stripping_preserves_newlines():
+    assert _clean_via_parse("Hello Translation>\nWorld") == "Hello\nWorld"
+
+
 def test_spaces_and_tabs_collapse_without_flattening_dialogue_lines():
     assert _clean_via_parse("  Hello\t\tworld  \n  Next   line\t") == "Hello world\nNext line"
 

@@ -75,6 +75,7 @@ def _is_cjk_token_character(char: str) -> bool:
         for start, end in (
             (0x1100, 0x11FF),
             (0x2E80, 0x2FFF),
+            (0x3000, 0x303F),
             (0x3040, 0x30FF),
             (0x3130, 0x318F),
             (0x31F0, 0x31FF),
@@ -85,6 +86,7 @@ def _is_cjk_token_character(char: str) -> bool:
             (0xD7B0, 0xD7FF),
             (0xF900, 0xFAFF),
             (0xFF66, 0xFF9D),
+            (0xFFA0, 0xFFDC),
             (0x20000, 0x2FA1F),
             (0x30000, 0x323AF),
         )
@@ -259,7 +261,7 @@ def _clean_translation_text(value: object) -> str:
     # Label tokens can survive midway through a line after an artifact block is
     # removed. The left boundary prevents stripping a longer word such as
     # ``preTranslation>``.
-    text = re.sub(r"(?<!\w)(?:translation|original|text)\s*>\s*", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"(?<!\w)(?:translation|original|text)[ \t]*>[ \t]*", "", text, flags=re.IGNORECASE)
     lines = []
     for line in text.split("\n"):
         stripped = line.strip()
@@ -326,6 +328,7 @@ def _contains_japanese(text: str) -> bool:
         if (
             0x3040 <= value <= 0x30FF
             or 0x31F0 <= value <= 0x31FF
+            or 0xFF66 <= value <= 0xFF9D
             or 0x3400 <= value <= 0x4DBF
             or 0x4E00 <= value <= 0x9FFF
             or 0xF900 <= value <= 0xFAFF
@@ -494,7 +497,12 @@ def _post_chat_completion(
         with urllib.request.urlopen(request, timeout=timeout) as response:
             body = response.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:500]
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")[:500]
+        except (TimeoutError, OSError) as read_exc:
+            raise LocalJsonTransientError(
+                f"Local chat server returned HTTP {exc.code}, but reading its error body failed: {read_exc}"
+            ) from read_exc
         error_type = (
             LocalJsonTransientError
             if exc.code in (408, 429) or 500 <= exc.code < 600
@@ -552,26 +560,6 @@ def _write_translation_cache(path: Path, entries: dict[str, str]) -> None:
     _write_atomic(
         path,
         json.dumps({"version": 1, "entries": entries}, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-    )
-
-
-def _single_cue_prompt(
-    subtitle: srt.Subtitle,
-    *,
-    source_lang: str,
-    target_lang: str,
-    tone: str,
-    extra_context: str | None,
-    instruction_text: str | None,
-) -> str:
-    """Build a smaller repair prompt for one cue."""
-    return build_batch_prompt(
-        LocalJsonBatch((subtitle,)),
-        source_lang=source_lang,
-        target_lang=target_lang,
-        tone=tone,
-        extra_context=extra_context,
-        instruction_text=instruction_text,
     )
 
 

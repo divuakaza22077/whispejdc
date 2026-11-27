@@ -34,6 +34,7 @@ def _prompt_token_count(prompt: str) -> int:
     cjk_ranges = (
         (0x1100, 0x11FF),
         (0x2E80, 0x2FFF),
+        (0x3000, 0x303F),
         (0x3040, 0x30FF),
         (0x3130, 0x318F),
         (0x31F0, 0x31FF),
@@ -44,6 +45,7 @@ def _prompt_token_count(prompt: str) -> int:
         (0xD7B0, 0xD7FF),
         (0xF900, 0xFAFF),
         (0xFF66, 0xFF9D),
+        (0xFFA0, 0xFFDC),
         (0x20000, 0x2FA1F),
         (0x30000, 0x323AF),
     )
@@ -120,6 +122,19 @@ def test_prompt_token_estimator_is_deterministic_and_conservative():
     assert local_json.estimate_prompt_tokens("漢字ab") == 35
     assert local_json.estimate_prompt_tokens("😀😀😀😀😀") == 34
     assert local_json.estimate_prompt_tokens("𠮷") == 33
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("\uffa0\uffa1\uffa2\uffa3\uffa4\uffa5\uffa6\uffa7", 40),
+        ("\u3000" * 8, 40),
+        ("한글" * 4, 40),
+        ("𠮷" * 8, 40),
+    ],
+)
+def test_prompt_token_estimator_covers_cjk_range_boundaries(text, expected):
+    assert local_json.estimate_prompt_tokens(text) == expected
 
 
 def test_oversized_batch_drops_context_before_splitting(monkeypatch, tmp_path: Path):
@@ -353,6 +368,15 @@ def test_translation_flags_cover_all_heuristics_and_boundaries(source, translati
         )
         == expected
     )
+
+
+def test_halfwidth_katakana_raises_residual_japanese_flag():
+    assert local_json.detect_translation_flags(
+        "abcdefghij",
+        "ｺﾝﾆﾁﾊ",
+        source_lang="japanese",
+        target_lang="english",
+    ) == ["residual_japanese"]
 
 
 def test_flagged_translations_are_retained_and_cached_cues_appear_in_later_report(monkeypatch, tmp_path: Path):
@@ -883,6 +907,30 @@ def test_transport_classifies_transient_failures(monkeypatch, outcome, transient
     assert isinstance(caught.value, local_json.LocalJsonTranslationError)
     if not transient:
         assert not isinstance(caught.value, local_json.LocalJsonTransientError)
+
+
+@pytest.mark.parametrize("read_error", [TimeoutError("body read timed out"), OSError("body read failed")])
+def test_http_error_body_read_failure_is_transient(monkeypatch, read_error):
+    class UnreadableHttpError(urllib.error.HTTPError):
+        def read(self):
+            raise read_error
+
+    outcome = UnreadableHttpError("http://fake", 503, "unavailable", {}, BytesIO(b"down"))
+
+    def fake_urlopen(request, timeout):
+        raise outcome
+
+    monkeypatch.setattr(local_json.urllib.request, "urlopen", fake_urlopen)
+    with pytest.raises(local_json.LocalJsonTransientError) as caught:
+        local_json._post_chat_completion(
+            "http://127.0.0.1:1234/v1/chat/completions",
+            model="fake-model",
+            prompt="Translate.",
+            temperature=0.1,
+            top_p=0.9,
+            timeout=10,
+        )
+    assert caught.value.__cause__ is read_error
 
 
 def test_response_validation_failure_is_not_transient(monkeypatch):
