@@ -83,6 +83,23 @@ class _BatchFailingStubAligner(_StubAligner):
         raise RuntimeError("batch exploded")
 
 
+class _ShortBatchStubAligner(_StubAligner):
+    """Return one batch result so unpack raises, then use configurable retries."""
+
+    def __init__(self, first_batch_result, retry_invalid_texts=(), retry_raising_texts=()):
+        super().__init__(invalid_texts=retry_invalid_texts)
+        self.first_batch_result = first_batch_result
+        self.retry_raising_texts = set(retry_raising_texts)
+
+    def align_batch(self, audio_paths, texts, language, audio_durations):
+        return [self.first_batch_result]
+
+    def align(self, audio_path, text, language, audio_durations):
+        if text in self.retry_raising_texts:
+            raise RuntimeError("per-frame exploded")
+        return self._result(text)
+
+
 def _orchestrator(aligner):
     return DecoupledSubtitlePipeline(
         framer=object(), generator=object(), cleaner=object(), aligner=aligner,
@@ -244,4 +261,65 @@ def test_per_frame_retry_path_tracks_partial_invalid(tmp_path):
     assert "".join(w["word"] for w in alignments[0][2]) == TEXTS[2]
     assert alignments[0][1] == []
     assert "1 of 3" in orch.alignment_partial
+    assert orch.alignment_unavailable is None
+
+
+def test_batch_unpack_failure_rolls_back_invalid_records_before_retry(tmp_path):
+    """A short batch list records frame 0 invalid, then retry must replace it."""
+    wav = _wav(tmp_path)
+    frames = [[TemporalFrame(0.0, 0.9), TemporalFrame(1.0, 1.9)]]
+    texts = [TEXTS[:2]]
+    invalid_frame0 = _StubAligner(invalid_texts=[TEXTS[0]])._result(TEXTS[0])
+    aligner = _ShortBatchStubAligner(
+        invalid_frame0,
+        retry_invalid_texts=[TEXTS[0]],
+    )
+    orch = _orchestrator(aligner)
+
+    alignments = orch._step5_7_align(frames, [[wav, wav]], texts, [2.0])
+
+    assert alignments is not None, "retry must not double-count frame 0 as invalid"
+    assert alignments[0][0] == []
+    assert "".join(w["word"] for w in alignments[0][1]) == TEXTS[1]
+    assert orch.alignment_partial is not None
+    assert "1 of 2" in orch.alignment_partial
+    assert orch.alignment_unavailable is None
+
+
+def test_retry_recovery_clears_stale_invalid_record(tmp_path):
+    """A frame invalid during unpack but valid on retry leaves no partial note."""
+    wav = _wav(tmp_path)
+    frames = [[TemporalFrame(0.0, 0.9), TemporalFrame(1.0, 1.9)]]
+    texts = [TEXTS[:2]]
+    invalid_frame0 = _StubAligner(invalid_texts=[TEXTS[0]])._result(TEXTS[0])
+    orch = _orchestrator(_ShortBatchStubAligner(invalid_frame0))
+
+    alignments = orch._step5_7_align(frames, [[wav, wav]], texts, [2.0])
+
+    assert alignments is not None
+    assert "".join(w["word"] for w in alignments[0][0]) == TEXTS[0]
+    assert "".join(w["word"] for w in alignments[0][1]) == TEXTS[1]
+    assert orch.alignment_partial is None
+    assert orch.alignment_unavailable is None
+
+
+def test_retry_exception_clears_partial_batch_assignment(tmp_path):
+    """A batch assignment cannot survive when that frame's retry raises."""
+    wav = _wav(tmp_path)
+    frames = [[TemporalFrame(0.0, 0.9), TemporalFrame(1.0, 1.9)]]
+    texts = [TEXTS[:2]]
+    valid_frame0 = _StubAligner()._result(TEXTS[0])
+    aligner = _ShortBatchStubAligner(
+        valid_frame0,
+        retry_raising_texts=[TEXTS[0]],
+    )
+    orch = _orchestrator(aligner)
+
+    alignments = orch._step5_7_align(frames, [[wav, wav]], texts, [2.0])
+
+    assert alignments is not None
+    assert alignments[0][0] == [], "stale batch words must be cleared before retry"
+    assert "".join(w["word"] for w in alignments[0][1]) == TEXTS[1]
+    assert orch.alignment_partial is not None
+    assert "1 of 2" in orch.alignment_partial
     assert orch.alignment_unavailable is None

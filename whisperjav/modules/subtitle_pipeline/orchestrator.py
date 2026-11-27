@@ -744,7 +744,12 @@ class DecoupledSubtitlePipeline:
                             ]
                             frame_alignments[frame_idx] = word_dicts
                     except Exception:
-                        # Batch failed — fall back to per-frame alignment
+                        # Batch failed — roll back this scene's partial unpack
+                        # before retrying every non-empty frame from scratch.
+                        invalid_frames = [
+                            (s, f) for s, f in invalid_frames if s != scene_idx
+                        ]
+                        frame_alignments = [[] for _ in frames]
                         logger.warning(
                             "[DecoupledPipeline] Batch alignment failed for scene %d, falling back to per-frame",
                             scene_idx,
@@ -771,6 +776,7 @@ class DecoupledSubtitlePipeline:
                                 ]
                                 frame_alignments[frame_idx] = word_dicts
                             except Exception:
+                                invalid_frames.append((scene_idx, frame_idx))
                                 logger.error(
                                     "[DecoupledPipeline] Alignment failed for scene %d frame %d",
                                     scene_idx,
@@ -809,9 +815,7 @@ class DecoupledSubtitlePipeline:
         )
 
         if invalid_frames:
-            # >= guards against a frame recorded twice (batch unpack raised
-            # after an invalid entry, then the per-frame retry re-recorded it).
-            if len(invalid_frames) >= attempted_frames:
+            if len(invalid_frames) == attempted_frames:
                 # Every attempted frame failed — keep the legacy aligner-free
                 # fallback for the whole file (Branch B).
                 self.alignment_unavailable = (
