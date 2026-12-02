@@ -56,9 +56,24 @@ When English docs change on `main`, a GitHub Action can automatically translate 
 ```bash
 git clone https://github.com/meizhong986/whisperjav.git
 cd whisperjav
-python -m venv venv
-source venv/bin/activate  # or venv\Scripts\activate on Windows
-python install.py --dev
+python3.12 -m venv .venv
+source .venv/bin/activate  # or .venv\Scripts\Activate.ps1 on Windows
+python -m pip install -e ".[dev]"
+```
+
+Use Python 3.12.10, the controller-verified environment version. Optional extras
+are declared in `pyproject.toml`, including `cli`, `gui`, `translate`, `llm`,
+`enhance`, `huggingface`, `whisperseg`, `whisperseg-gpu`, `qwen`, `analysis`,
+`dev`, and combined feature extras. The controller-provided
+`requirements-lock.txt` is a pragmatic installed-version constraints snapshot,
+not a cross-platform hash lock. Direct VCS dependencies remain in
+`pyproject.toml`.
+
+For CUDA 12.8, install the matched PyTorch pair before the project extras:
+
+```bash
+python -m pip install torch==2.11.0+cu128 torchaudio==2.11.0+cu128 --index-url https://download.pytorch.org/whl/cu128
+python -m pip install -e ".[qwen,translate,dev]" -c requirements-lock.txt
 ```
 
 ### Code Style
@@ -78,11 +93,19 @@ python scripts/run_tests.py --fast     # skip the files that load real models
 
 Some files shell out to the real CLI and take a minute each, so a single
 `pytest` process is slow and loses every later result if one file crashes. The
-runner gives you a per-file table instead. A single file is still just:
+runner gives you a per-file table instead. `--fast` excludes tests marked `slow`,
+`gated_model`, `e2e`, and `integration`. It also skips legacy diagnostic files
+that perform model/audio work during module import, because marker filtering
+occurs after collection. Forward pytest arguments after `--`, for example
+`python scripts/run_tests.py --fast -- -k translation`. A single file is still just:
 
 ```bash
 python -m pytest tests/test_config_v4.py -v
 ```
+
+Lint changed Python files with `python scripts/lint_changed.py --staged` or
+`python scripts/lint_changed.py --base main`. `pre-commit run` runs the staged
+changed-file hook. Measure repo-wide legacy lint debt with `python -m ruff check .`.
 
 ### Pull Request Process
 

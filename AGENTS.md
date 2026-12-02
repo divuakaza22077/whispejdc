@@ -34,24 +34,36 @@ unilaterally change a contract. The orchestrator coordinates the affected areas.
 
 ## 2. Build / test / run (verified commands)
 
-**Dev environment is the `WJ` Anaconda env** (`C:\Users\MK\anaconda3\envs\WJ`). Activate it
-first; run all commands inside it. The repo-local `.venv` is an unused leftover — ignore it.
+Use Python 3.12.10 for the controller-verified environment. Create and activate a
+virtual environment using the normal `venv` commands for your platform. Install
+the extras declared in `pyproject.toml` as needed: `cli`, `gui`, `translate`,
+`llm`, `enhance`, `huggingface`, `whisperseg`, `whisperseg-gpu`, `qwen`,
+`analysis`, `dev`, and the documented combined extras. The controller-provided
+`requirements-lock.txt` is a constraints snapshot used to constrain installation,
+not a cross-platform, hash-pinned lock. It records pragmatic installed versions;
+direct VCS dependencies continue to be declared in `pyproject.toml`.
+
+For CUDA 12.8, install the matched PyTorch pair first, then the project extras:
 
 ```bash
-conda activate WJ
+python -m pip install torch==2.11.0+cu128 torchaudio==2.11.0+cu128 --index-url https://download.pytorch.org/whl/cu128
+python -m pip install -e ".[qwen,translate,dev]" -c requirements-lock.txt
+```
 
-# Editable (re)install (used by owner after the folder move):
-uv pip install -e . --no-deps
+Run tests one file per process with `python scripts/run_tests.py`. Use
+`python scripts/run_tests.py --fast` to filter `slow`, `gated_model`, `e2e`, and
+`integration` markers and skip the legacy diagnostic files that execute model or
+audio work during module import. Forward pytest arguments after `--`, for example
+`python scripts/run_tests.py --fast -- -k translation`. Separate processes isolate
+crashes and preserve later-file results. Run one file directly with
+`python -m pytest tests/test_config_v4.py`.
 
-# Tests
-python scripts/run_tests.py                  # all, one file per process
-python scripts/run_tests.py --fast           # all but the slow, model-loading files
-python -m pytest tests/test_config_v4.py     # one file
+Changed-file lint commands are `python scripts/lint_changed.py --staged` and
+`python scripts/lint_changed.py --base main`. `pre-commit run` runs the staged
+changed-file hook. Repo-wide lint is available for measuring legacy debt with
+`python -m ruff check .`; that debt is reported rather than suppressed.
 
-# Lint / format
-python -m ruff check whisperjav/
-python -m ruff format whisperjav/
-
+```bash
 # Inspect resolved config WITHOUT running ASR (the safe config probe)
 python -m whisperjav.main --dump-params /dev/null --mode balanced --sensitivity aggressive
 
@@ -86,17 +98,13 @@ The **interface contracts** between these areas: `docs/architecture/MODULE_CONTR
 - **Call-chain verification is mandatory** before declaring any GUI→CLI feature done (`CLAUDE.md`).
 - **No parallel heavy local processes** (multiple concurrent GPU/ASR runs freeze the machine). Parallel *reasoning* subagents are fine.
 - **Do not push or commit without explicit owner authorization.**
-- Active branch is **`dev_v1.9.0`** (CrispASR WIP); `whisperjav/config/asr_config.json` is intentionally modified — do not commit it. See `memory/project_v190_crispasr_test_loop_resume_pointer.md`.
 
 ---
 
-## 5. Environment notes (post-folder-move, 2026-06)
+## 5. Environment
 
-The project moved `C:\bin\git\…` → `D:\Git\WhisperJav_V1_Minami_Edition`. The **`WJ` conda env
-is the dev env and is healthy** (reports current version 1.8.14). Other conda envs exist
-(`WJ2`, `WJ_TEST`, `HF`, `QWEN`) for testing/scratch. The repo-local **`.venv` is a stale
-leftover** whose editable finder still points at the old path — it is NOT used; do not judge
-the environment by it. The old `C:\bin\git\…` folder also still exists on disk.
+Use the project Python version and dependency instructions above. Environment
+state is local to each checkout and should be verified in that environment.
 
 ---
 

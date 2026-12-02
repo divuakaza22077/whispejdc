@@ -1,0 +1,9 @@
+repos:
+  - repo: local
+    hooks:
+      - id: whisperjav-lint-changed
+        name: Ruff on staged Python files
+        entry: python scripts/lint_changed.py --staged
+        language: system
+        types: [python]
+        pass_filenames: false
