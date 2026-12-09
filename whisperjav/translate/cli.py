@@ -506,6 +506,12 @@ def main():
     # Keep utility commands and local JSON usable with the minimal runtime.
     if provider_name == 'local-json':
         _check_translate_dependencies(require_pysubtrans=False, require_openai=False)
+        if args.max_batch_size is not None and args.max_batch_size < 1:
+            parser.error("--max-batch-size must be at least 1")
+        if args.max_retries < 0:
+            parser.error("--max-retries must be at least 0")
+        if args.translate_gpu_layers < -1:
+            parser.error("--translate-gpu-layers must be at least -1")
     else:
         _check_translate_dependencies(require_pysubtrans=True, require_openai=True)
 
@@ -544,7 +550,11 @@ def main():
     target_lang = merged.get('target_language', 'english')
 
     # Resolve instruction file
-    instruction_file = resolve_instruction_file_or_content(args, merged)
+    instruction_file = None
+    if provider_name != 'local-json' or args.instructions_file:
+        instruction_file = resolve_instruction_file_or_content(args, merged)
+        if provider_name == 'local-json' and args.instructions_file and instruction_file is None:
+            parser.error(f"Instruction file not found: {args.instructions_file}")
 
     # Build provider options (tone-aware defaults, settings, then CLI).
     # settings.get('tone') is the tone the file was SAVED with — the saved
@@ -703,6 +713,14 @@ def main():
     local_json_api_base = None
     local_json_batch_size = None
     local_json_server_started = False
+    local_json_budget = None
+    local_json_context = 8192 if args.ollama_num_ctx is None else args.ollama_num_ctx
+    if provider_name == 'local-json':
+        from .local_json import LocalJsonTranslationError, local_json_prompt_budget
+        try:
+            local_json_budget = local_json_prompt_budget(local_json_context)
+        except LocalJsonTranslationError as exc:
+            parser.error(str(exc))
 
     for i, input_path in enumerate(files_to_process):
         # Determine output path for this file
@@ -739,7 +757,6 @@ def main():
 
                 if i == 0:
                     n_gpu_layers = getattr(args, 'translate_gpu_layers', -1)
-                    n_ctx = getattr(args, 'ollama_num_ctx', None) or 8192
                     local_json_batch_size = min(
                         max(1, int(merged.get('max_batch_size', 30))), 8
                     )
@@ -759,7 +776,7 @@ def main():
                             local_json_api_base, _port, diagnostics = start_local_server(
                                 model=model,
                                 n_gpu_layers=n_gpu_layers,
-                                n_ctx=n_ctx,
+                                n_ctx=local_json_context,
                                 chat_stream=False,
                             )
                             local_json_server_started = True
@@ -791,12 +808,15 @@ def main():
                         target_lang=target_lang,
                         tone=effective_tone,
                         max_batch_size=local_json_batch_size,
+                        max_prompt_tokens=local_json_budget,
                         temperature=(
                             args.temperature if args.temperature is not None else 0.1
                         ),
                         top_p=provider_options.get('top_p', 0.9),
                         max_retries=provider_options.get('max_retries', 3),
                         instruction_file=instruction_file,
+                        cache_path=output_path.with_name(output_path.name + ".cache.json"),
+                        cache_endpoint=None if args.endpoint else "bundled-llama",
                         api_key=api_key or None,
                         extra_context=extra_context if extra_context else None,
                         progress_callback=_local_json_progress,

@@ -2640,6 +2640,12 @@ class WhisperJAVAPI:
                 },
                 # ── Tab 5: Output ─────────────────────────────────────
                 "output": {
+                    "drop_nonverbal_lines": {
+                        "type": "checkbox",
+                        "label": "Filter standalone vocalizations",
+                        "description": "Turn off to keep short replies, breaths, moans, and other vocalizations in the Japanese subtitles.",
+                        "default": True,
+                    },
                     "regroup_mode": {
                         "type": "dropdown",
                         "label": "Subtitle Regrouping",
@@ -3477,6 +3483,10 @@ class WhisperJAVAPI:
 
             if config.get('translate_gpu_layers') is not None:
                 args += ["--translate-gpu-layers", str(config['translate_gpu_layers'])]
+            if config.get('translate_temperature') is not None:
+                args += ["--translate-temperature", str(config['translate_temperature'])]
+            if config.get('translate_top_p') is not None:
+                args += ["--translate-top-p", str(config['translate_top_p'])]
 
             if config.get('translate_title'):
                 args += ["--translate-title", config['translate_title']]
@@ -3841,8 +3851,8 @@ class WhisperJAVAPI:
                 'maxBatchSize': backend.get('max_batch_size', 30),
                 'maxRetries': backend.get('max_retries', 3),
                 'gpuLayers': backend.get('gpu_layers', -1),
-                'temperature': model_params.get('temperature') or 0.5,
-                'topP': model_params.get('top_p') or 0.9,
+                'temperature': 0.5 if model_params.get('temperature') is None else model_params['temperature'],
+                'topP': 0.9 if model_params.get('top_p') is None else model_params['top_p'],
                 'customEndpoint': backend.get('custom_endpoint', '') or '',
                 'ollamaUrl': backend.get('ollama_url', '') or '',
                 'provider': backend.get('provider', ''),
@@ -4455,8 +4465,14 @@ class WhisperJAVAPI:
                 args.extend(["--scene-threshold", str(options['scene_threshold'])])
             if options.get('max_batch_size'):
                 args.extend(["--max-batch-size", str(options['max_batch_size'])])
-            if options.get('max_retries'):
+            if options.get('max_retries') is not None:
                 args.extend(["--max-retries", str(options['max_retries'])])
+            if options.get('gpu_layers') is not None:
+                args.extend(["--translate-gpu-layers", str(options['gpu_layers'])])
+            if options.get('temperature') is not None:
+                args.extend(["--temperature", str(options['temperature'])])
+            if options.get('top_p') is not None:
+                args.extend(["--top-p", str(options['top_p'])])
             # Output directory — honor the shared Destination section.
             # 'source' is a sentinel meaning "save next to input file" (default).
             _out_dir = options.get('output_dir', '')

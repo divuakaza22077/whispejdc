@@ -5,8 +5,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from whisperjav.modules.subtitle_pipeline.reconstruction import split_frame_to_words
 from whisperjav.modules.subtitle_pipeline.aligners.qwen3 import Qwen3ForcedAlignerAdapter
+from whisperjav.modules.subtitle_pipeline.reconstruction import split_frame_to_words
 
 
 def test_vad_only_synthetic_words_do_not_fill_internal_silence():
@@ -60,40 +60,35 @@ def test_overlapping_and_unsorted_regions_are_merged():
     assert words[0]["start"] >= 1.0 and words[-1]["end"] <= 2.5
 
 
-def test_min_display_duration_extended_but_never_overlaps_next_chunk():
+def test_short_chunks_end_at_speech_boundaries():
     words = split_frame_to_words("あ。い。", 0.5, 3.0,
                                  speech_regions=[(1.0, 1.1), (2.0, 2.1)])
     assert len(words) == 2
     assert words[0]["start"] == 1.0
-    # 0.1 s chunk extended toward 0.2 s, but never past the next chunk's start
-    assert words[0]["end"] == pytest.approx(1.2)
+    assert words[0]["end"] == pytest.approx(1.1)
     assert words[0]["end"] <= words[1]["start"]
     assert words[1]["start"] == 2.0
-    # last chunk extended toward 0.2 s, capped at frame end
-    assert words[1]["end"] == pytest.approx(2.2)
+    assert words[1]["end"] == pytest.approx(2.1)
     assert all(w["end"] > w["start"] for w in words)
 
 
-def test_min_display_duration_yields_to_frame_end_and_next_start():
-    # Tiny speech near the frame end: 0.2 s target yields to the caps,
-    # but every chunk must still have positive duration.
+def test_short_speech_keeps_positive_nonoverlapping_chunks():
     words = split_frame_to_words("あ。い。", 0.5, 1.1,
                                  speech_regions=[(1.0, 1.05)])
     assert len(words) == 2
     assert words[0]["end"] <= words[1]["start"] + 1e-9
-    assert words[-1]["end"] <= 1.1
+    assert words[-1]["end"] == pytest.approx(1.05)
     assert all(w["end"] > w["start"] for w in words)
 
 
-def test_single_chunk_min_display_duration_capped_at_frame_end():
+def test_single_short_chunk_ends_at_last_speech_boundary():
     words = split_frame_to_words("短句", 0.5, 3.0, speech_regions=[(1.0, 1.05)])
     assert len(words) == 1
     assert words[0]["start"] == 1.0
-    assert words[0]["end"] == pytest.approx(1.2)
-    # Same tiny region, but the frame ends before 0.2 s can be reached
+    assert words[0]["end"] == pytest.approx(1.05)
     words = split_frame_to_words("短句", 0.5, 1.1, speech_regions=[(1.0, 1.05)])
     assert words[0]["start"] == 1.0
-    assert words[0]["end"] == pytest.approx(1.1)
+    assert words[0]["end"] == pytest.approx(1.05)
 
 
 def test_adjacent_regions_merge_no_silence_jump():

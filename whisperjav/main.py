@@ -54,6 +54,7 @@ warnings.filterwarnings("ignore", message=r".*urllib3.*or chardet.*doesn't match
 # ===========================================================================
 
 import argparse
+import math
 import sys
 from pathlib import Path
 import json
@@ -157,15 +158,19 @@ LANGUAGE_CODE_MAP = {
 }
 
 
-def _parse_qwen_params(raw_value: str | None, pass_number: int) -> Any:
+def _parse_qwen_params(raw_value: str | None, pass_number: int) -> dict[str, Any] | None:
     """Parse --passN-qwen-params identically for runtime and diagnostic dumps."""
     if not raw_value:
         return None
     try:
-        return json.loads(raw_value)
+        params = json.loads(raw_value)
     except json.JSONDecodeError as exc:
         logger.error(f"Invalid JSON in --pass{pass_number}-qwen-params: {exc}")
         sys.exit(1)
+    if not isinstance(params, dict):
+        logger.error(f"--pass{pass_number}-qwen-params must be a JSON object")
+        sys.exit(1)
+    return params
 
 
 # Speech-enhancement backends accepted on the CLI.  Kept in step with
@@ -747,6 +752,8 @@ def parse_arguments():
         default=3,
         help="Maximum retries for local JSON translation batches (default: 3)"
     )
+    translation_group.add_argument("--translate-temperature", type=float, help="Translation sampling temperature")
+    translation_group.add_argument("--translate-top-p", type=float, help="Translation nucleus sampling threshold")
     translation_group.add_argument(
         "--stream",
         action="store_true",
@@ -987,7 +994,7 @@ def parse_arguments():
                            action="store_false",
                            help="Disable adaptive step-down")
     qwen_align_group.add_argument("--qwen-stepdown-initial-group", type=float, default=None,
-                           help="Tier 1 group duration for step-down (pipeline default: 6.0)")
+                           help="Tier 1 group duration for step-down (default: the normal frame group duration)")
     qwen_align_group.add_argument("--qwen-stepdown-fallback-group", type=float, default=None,
                            help="Tier 2 fallback group duration for step-down (pipeline default: 6.0)")
 
@@ -1014,7 +1021,7 @@ def parse_arguments():
                                 "tokens is dropped. Applies to all Qwen backends (qwen3 / cohere / anime-whisper).")
     qwen_output_group.add_argument("--no-qwen-drop-nonverbal-lines", dest="qwen_drop_nonverbal_lines",
                            action="store_false",
-                           help="Keep lone nonverbal subtitle lines (disable the Phase-8 filter)")
+                           help="Keep standalone reactions and nonverbal vocalizations by disabling both Phase-8 line filters")
     qwen_output_group.add_argument("--qwen-leading-silence", type=int, default=None, metavar="MS",
                            help="Silence in milliseconds placed before every audio window sent to "
                                 "anime-whisper (default: 200, but 0 with the Silero segmenters; 0 turns "
@@ -1321,6 +1328,189 @@ def print_subtitle_metrics(totals: Dict[str, int]):
         print(f"  Untracked delta    : {discrepancy}")
 
 
+def _resolve_qwen_options(args: argparse.Namespace) -> dict[str, Any]:
+    """Resolve single-pass Qwen options without importing a model runtime."""
+    from whisperjav.config.anime_whisper_vad import anime_whisperseg_defaults
+    from whisperjav.config.segmenter_presets import resolve_segmenter_sensitivity
+
+    # Resolve sensitivity preset into segmenter_config
+    _qwen_sensitivity = getattr(args, 'qwen_sensitivity', 'balanced')
+    _qwen_segmenter = getattr(args, 'qwen_segmenter', 'whisperseg')
+    # anime-whisper: v1.8.13 default flipped TEN -> WhisperSeg (must
+    # override BEFORE sensitivity resolution). Only fires when user did
+    # not explicitly pass --qwen-segmenter.
+    _gen_backend_early = getattr(args, 'qwen_generator', 'qwen3')
+    if _gen_backend_early == "anime-whisper":
+        if not any(a.startswith('--qwen-segmenter') for a in sys.argv):
+            _qwen_segmenter = "whisperseg"
+    _user_vad_overrides = {}
+    _vad_thr = getattr(args, 'qwen_vad_threshold', None)
+    if _vad_thr is not None:
+        _user_vad_overrides["threshold"] = _vad_thr
+    # --qwen-max-speech-duration: explicit CLI cap on single-segment length.
+    # A SEGMENTER_PARAM, so it routes via segmenter_config to BOTH the Phase-4
+    # segmenter and the vad-grouped framer (the binding VAD for anime). Wins
+    # over the preset/table below.
+    _max_speech = getattr(args, 'qwen_max_speech_duration', None)
+    if _max_speech is not None:
+        _user_vad_overrides["max_speech_duration_s"] = float(_max_speech)
+    # v1.9.0 anime/qwen3 VAD defaults — fill in when the user gave no CLI value.
+    #   anime-whisper -> per-sensitivity table (config/anime_whisper_vad.py):
+    #                    threshold, neg_threshold, min_silence_duration_ms,
+    #                    max_speech_duration_s where the table pins them.
+    #                    Single-source lift via apply_anime_segmenter_defaults
+    #                    (2026-07-30 fix — per-key copies here dropped
+    #                    neg_threshold as dead config). qwen3 -> flat
+    #                    threshold 0.25. Cohere excluded. Explicit CLI flags
+    #                    always win (setdefault).
+    # v1.9.0 fix (code-review): these are WhisperSeg-scale values — inject
+    # them ONLY when the segmenter actually is whisperseg. Injecting the
+    # flat 0.25 (or the anime table) as a user-override on TEN/Silero/
+    # FireRedVAD rode above THEIR per-sensitivity YAML presets in
+    # resolve_qwen_sensitivity, silently replacing e.g. TEN's tuned
+    # 0.42/0.32/0.22 gradient and making the sensitivity selector inert.
+    # One decision for every entry point (config/chronosjav_vad.py): anime
+    # table / Qwen3-ASR values (threshold 0.25, longest segment 4.0 s since
+    # v1.9.4), WhisperSeg only; for TEN and FireRedVAD the longest segment
+    # 4.0 s only (owner, 2026-10-08). User values kept.
+    from whisperjav.config.chronosjav_vad import apply_chronosjav_segmenter_defaults
+    apply_chronosjav_segmenter_defaults(
+        _user_vad_overrides, _gen_backend_early, _qwen_segmenter, _qwen_sensitivity)
+    # v1.9.0: VAD padding routed to pipeline scalars (segmenter_start/end_pad_ms)
+    # below, NOT into segmenter_config — the pipeline injects start/end pad at
+    # clobber time, so a speech_pad_ms in segmenter_config would be overwritten.
+    _resolved_segmenter_config = resolve_segmenter_sensitivity(
+        _qwen_segmenter, _qwen_sensitivity, _user_vad_overrides or None
+    )
+    _qwen_enhancer_backend, _, _qwen_enhancer_detail = (
+        getattr(args, 'qwen_enhancer', 'none') or 'none').partition(":")
+
+    # Build Qwen kwargs — pipeline owns defaults for group duration
+    # and step-down params; CLI only forwards explicit user overrides.
+    qwen_kwargs = {
+        "subs_language": args.subs_language,
+        # Context-Aware Chunking
+        "qwen_input_mode": getattr(args, 'qwen_input_mode', 'assembly'),
+        "qwen_safe_chunking": getattr(args, 'qwen_safe_chunking', True),
+        # Scene detection
+        "scene_detector": getattr(args, 'qwen_scene', 'none'),
+        # Speech enhancement. --qwen-enhancer accepts "backend" or
+        # "backend:detail"; the factory only knows plain backend names, so
+        # the detail is separated here and becomes the model, exactly as
+        # pass_worker._parse_speech_enhancer does for a two-pass run.
+        "speech_enhancer": _qwen_enhancer_backend,
+        "speech_enhancer_model": _qwen_enhancer_detail or getattr(args, 'qwen_enhancer_model', None),
+        "enhance_for_vad": getattr(args, 'enhance_for_vad', False),
+        # Speech segmentation / VAD
+        "speech_segmenter": _qwen_segmenter,
+        "segmenter_config": _resolved_segmenter_config or None,
+        # Adaptive Step-Down
+        "stepdown_enabled": getattr(args, 'qwen_stepdown', True),
+        # v1.9.0: Phase-8 nonverbal single-token line filter (default on)
+        "drop_nonverbal_lines": getattr(args, 'qwen_drop_nonverbal_lines', True),
+        # v1.9.4: anime-whisper lead-in silence; None keeps the pipeline default (200 ms, 0 with Silero)
+        **({"anime_leading_silence_ms": args.qwen_leading_silence}
+           if getattr(args, 'qwen_leading_silence', None) is not None else {}),
+        # Generator backend selection (v1.8.6+)
+        "generator_backend": getattr(args, 'qwen_generator', 'qwen3'),
+        # Qwen ASR
+        "model_id": getattr(args, 'qwen_model_id', 'Qwen/Qwen3-ASR-1.7B'),
+        "device": getattr(args, 'qwen_device', 'auto'),
+        "dtype": getattr(args, 'qwen_dtype', 'auto'),
+        "batch_size": getattr(args, 'qwen_batch_size', 1),
+        "max_new_tokens": getattr(args, 'qwen_max_tokens', 4096),
+        "language": (lambda _l: None if _l in (None, "auto", "") else _l)(getattr(args, 'qwen_language', 'Japanese')),
+        "timestamps": getattr(args, 'qwen_timestamps', 'word'),
+        "aligner_id": getattr(args, 'qwen_aligner', 'Qwen/Qwen3-ForcedAligner-0.6B'),
+        "context": getattr(args, 'qwen_context', ''),
+        "context_file": getattr(args, 'qwen_context_file', None),
+        "attn_implementation": getattr(args, 'qwen_attn', 'auto'),
+        # Timestamp resolution (v1.9.0 default: vad_only — no ForcedAligner)
+        "timestamp_mode": getattr(args, 'qwen_timestamp_mode', 'vad_only'),
+        # Japanese post-processing
+        "japanese_postprocess": getattr(args, 'qwen_japanese_postprocess', False),
+        "postprocess_preset": getattr(args, 'qwen_postprocess_preset', 'high_moan'),
+        # Subtitle regrouping (O1)
+        "regroup_mode": getattr(args, 'qwen_regroup', 'standard'),
+        # Temporal framing for assembly mode (GAP-5)
+        "qwen_framer": getattr(args, 'qwen_framer', 'vad-grouped'),
+        "framer_srt_path": getattr(args, 'qwen_framer_srt_path', None),
+        # Assembly text cleaner
+        "assembly_cleaner": getattr(args, 'qwen_assembly_cleaner', True),
+        # Generation safety controls
+        "repetition_penalty": getattr(args, 'qwen_repetition_penalty', 1.1),
+        "max_tokens_per_audio_second": getattr(args, 'qwen_max_tokens_per_second', 20.0),
+    }
+    # Pipeline-owned defaults: only forward when user explicitly sets a value
+    _scene_min = getattr(args, 'qwen_scene_min_duration', None)
+    if _scene_min is not None:
+        qwen_kwargs["scene_min_duration"] = _scene_min
+    _scene_max = getattr(args, 'qwen_scene_max_duration', None)
+    if _scene_max is not None:
+        qwen_kwargs["scene_max_duration"] = _scene_max
+    _scene_thr = getattr(args, 'qwen_scene_clustering_threshold', None)
+    if _scene_thr is not None:
+        qwen_kwargs["scene_clustering_threshold"] = _scene_thr
+    _max_grp = getattr(args, 'qwen_max_group_duration', None)
+    if _max_grp is not None:
+        qwen_kwargs["segmenter_max_group_duration"] = _max_grp
+    _chunk_thr = getattr(args, 'qwen_chunk_threshold', None)
+    if _chunk_thr is not None:
+        qwen_kwargs["segmenter_chunk_threshold"] = _chunk_thr
+    # v1.9.0: asymmetric VAD padding (pipeline owns default 100/200). Legacy
+    # --qwen-vad-padding maps symmetrically; explicit start/end win per-side.
+    _vad_pad_legacy = getattr(args, 'qwen_vad_padding', None)
+    if _vad_pad_legacy is not None:
+        qwen_kwargs["segmenter_start_pad_ms"] = max(0, int(_vad_pad_legacy))
+        qwen_kwargs["segmenter_end_pad_ms"] = max(0, int(_vad_pad_legacy))
+    _vad_start_pad = getattr(args, 'qwen_vad_start_pad', None)
+    if _vad_start_pad is not None:
+        qwen_kwargs["segmenter_start_pad_ms"] = max(0, int(_vad_start_pad))
+    _vad_end_pad = getattr(args, 'qwen_vad_end_pad', None)
+    if _vad_end_pad is not None:
+        qwen_kwargs["segmenter_end_pad_ms"] = max(0, int(_vad_end_pad))
+    _sd_init = getattr(args, 'qwen_stepdown_initial_group', None)
+    if _sd_init is not None:
+        qwen_kwargs["stepdown_initial_group"] = _sd_init
+    _sd_fb = getattr(args, 'qwen_stepdown_fallback_group', None)
+    if _sd_fb is not None:
+        qwen_kwargs["stepdown_fallback_group"] = _sd_fb
+    # When anime-whisper generator is selected, override ASR model defaults
+    # unless the user explicitly set them via CLI flags
+    _gen_backend = qwen_kwargs.get("generator_backend", "qwen3")
+    if _gen_backend == "anime-whisper":
+        # v1.9.0: per-sensitivity WhisperSeg VAD defaults (owner table, single
+        # source of truth). Balanced is the fallback for unknown sensitivity.
+        _aw_vad = anime_whisperseg_defaults(_qwen_sensitivity)
+        if not any(a.startswith('--qwen-model-id') for a in sys.argv):
+            qwen_kwargs["model_id"] = "litagin/anime-whisper"
+        if not any(a.startswith('--qwen-timestamp-mode') for a in sys.argv):
+            qwen_kwargs["timestamp_mode"] = "vad_only"
+        if not any(a.startswith('--qwen-assembly-cleaner') for a in sys.argv):
+            qwen_kwargs["assembly_cleaner"] = False
+        if not any(a.startswith('--qwen-stepdown') for a in sys.argv):
+            qwen_kwargs["stepdown_enabled"] = False
+        if not any(a.startswith('--qwen-chunk-threshold') for a in sys.argv):
+            qwen_kwargs["segmenter_chunk_threshold"] = _aw_vad["chunk_threshold_s"]
+        if not any(a.startswith('--qwen-max-group-duration') for a in sys.argv):
+            qwen_kwargs["segmenter_max_group_duration"] = _aw_vad["max_group_duration_s"]
+        # Per-sensitivity padding. The explicit pad flags (applied above) win;
+        # --qwen-vad-padding sets both sides symmetrically, so it gates both.
+        if not any(a.startswith(('--qwen-vad-start-pad', '--qwen-vad-padding')) for a in sys.argv):
+            qwen_kwargs["segmenter_start_pad_ms"] = int(_aw_vad["start_pad_ms"])
+        if not any(a.startswith(('--qwen-vad-end-pad', '--qwen-vad-padding')) for a in sys.argv):
+            qwen_kwargs["segmenter_end_pad_ms"] = int(_aw_vad["end_pad_ms"])
+    else:
+        # Qwen3-ASR + WhisperSeg: end pad 0 ms at every sensitivity (owner, 2026-10-09);
+        # config/chronosjav_vad.py. The explicit pad flags (applied above) win; read from
+        # args, not sys.argv, so an abbreviated flag (--qwen-vad-end 50) also counts.
+        from whisperjav.config.chronosjav_vad import chronosjav_end_pad_default
+        _end_pad_default = chronosjav_end_pad_default(_gen_backend, _qwen_segmenter)
+        if (_end_pad_default is not None and _vad_end_pad is None and _vad_pad_legacy is None):
+            qwen_kwargs["segmenter_end_pad_ms"] = _end_pad_default
+    return qwen_kwargs
+
+
 def process_files_sync(media_files: List[Dict], args: argparse.Namespace, resolved_config: Dict,
                        outcomes: Optional[List[FileOutcome]] = None) -> List[FileOutcome]:
     """Process files synchronously with enhanced progress reporting.
@@ -1539,191 +1729,15 @@ def process_files_sync(media_files: List[Dict], args: argparse.Namespace, resolv
     elif args.mode == "qwen":
         # Dedicated Qwen3-ASR pipeline (ADR-004)
         from whisperjav.pipelines.qwen_pipeline import QwenPipeline
-        from whisperjav.ensemble.pass_worker import resolve_qwen_sensitivity, SEGMENTER_PARAMS
-        from whisperjav.config.anime_whisper_vad import anime_whisperseg_defaults
         initial_output_dir = str(Path(media_files[0]['path']).parent) if output_to_source else args.output_dir
-        # Resolve sensitivity preset into segmenter_config
-        _qwen_sensitivity = getattr(args, 'qwen_sensitivity', 'balanced')
-        _qwen_segmenter = getattr(args, 'qwen_segmenter', 'whisperseg')
-        # anime-whisper: v1.8.13 default flipped TEN -> WhisperSeg (must
-        # override BEFORE sensitivity resolution). Only fires when user did
-        # not explicitly pass --qwen-segmenter.
-        _gen_backend_early = getattr(args, 'qwen_generator', 'qwen3')
-        if _gen_backend_early == "anime-whisper":
-            if not any(a.startswith('--qwen-segmenter') for a in sys.argv):
-                _qwen_segmenter = "whisperseg"
-        _user_vad_overrides = {}
-        _vad_thr = getattr(args, 'qwen_vad_threshold', None)
-        if _vad_thr is not None:
-            _user_vad_overrides["threshold"] = _vad_thr
-        # --qwen-max-speech-duration: explicit CLI cap on single-segment length.
-        # A SEGMENTER_PARAM, so it routes via segmenter_config to BOTH the Phase-4
-        # segmenter and the vad-grouped framer (the binding VAD for anime). Wins
-        # over the preset/table below.
-        _max_speech = getattr(args, 'qwen_max_speech_duration', None)
-        if _max_speech is not None:
-            _user_vad_overrides["max_speech_duration_s"] = float(_max_speech)
-        # v1.9.0 anime/qwen3 VAD defaults — fill in when the user gave no CLI value.
-        #   anime-whisper -> per-sensitivity table (config/anime_whisper_vad.py):
-        #                    threshold, neg_threshold, min_silence_duration_ms,
-        #                    max_speech_duration_s where the table pins them.
-        #                    Single-source lift via apply_anime_segmenter_defaults
-        #                    (2026-07-30 fix — per-key copies here dropped
-        #                    neg_threshold as dead config). qwen3 -> flat
-        #                    threshold 0.25. Cohere excluded. Explicit CLI flags
-        #                    always win (setdefault).
-        # v1.9.0 fix (code-review): these are WhisperSeg-scale values — inject
-        # them ONLY when the segmenter actually is whisperseg. Injecting the
-        # flat 0.25 (or the anime table) as a user-override on TEN/Silero/
-        # FireRedVAD rode above THEIR per-sensitivity YAML presets in
-        # resolve_qwen_sensitivity, silently replacing e.g. TEN's tuned
-        # 0.42/0.32/0.22 gradient and making the sensitivity selector inert.
-        # One decision for every entry point (config/chronosjav_vad.py): anime
-        # table / Qwen3-ASR values (threshold 0.25, longest segment 4.0 s since
-        # v1.9.4), WhisperSeg only; for TEN and FireRedVAD the longest segment
-        # 4.0 s only (owner, 2026-10-08). User values kept.
-        from whisperjav.config.chronosjav_vad import apply_chronosjav_segmenter_defaults
-        apply_chronosjav_segmenter_defaults(
-            _user_vad_overrides, _gen_backend_early, _qwen_segmenter, _qwen_sensitivity)
-        # v1.9.0: VAD padding routed to pipeline scalars (segmenter_start/end_pad_ms)
-        # below, NOT into segmenter_config — the pipeline injects start/end pad at
-        # clobber time, so a speech_pad_ms in segmenter_config would be overwritten.
-        _resolved_segmenter_config = resolve_qwen_sensitivity(
-            _qwen_segmenter, _qwen_sensitivity, _user_vad_overrides or None
+        pipeline = QwenPipeline(
+            **_resolve_qwen_options(args),
+            output_dir=initial_output_dir,
+            temp_dir=args.temp_dir,
+            keep_temp_files=args.keep_temp,
+            save_metadata_json=args.debug,
+            progress_display=progress,
         )
-        _qwen_enhancer_backend, _, _qwen_enhancer_detail = (
-            getattr(args, 'qwen_enhancer', 'none') or 'none').partition(":")
-
-        # Build Qwen kwargs — pipeline owns defaults for group duration
-        # and step-down params; CLI only forwards explicit user overrides.
-        qwen_kwargs = {
-            "output_dir": initial_output_dir,
-            "temp_dir": args.temp_dir,
-            "keep_temp_files": args.keep_temp,
-            "save_metadata_json": getattr(args, 'debug', False),
-            "progress_display": progress,
-            "subs_language": args.subs_language,
-            # Context-Aware Chunking
-            "qwen_input_mode": getattr(args, 'qwen_input_mode', 'assembly'),
-            "qwen_safe_chunking": getattr(args, 'qwen_safe_chunking', True),
-            # Scene detection
-            "scene_detector": getattr(args, 'qwen_scene', 'none'),
-            # Speech enhancement. --qwen-enhancer accepts "backend" or
-            # "backend:detail"; the factory only knows plain backend names, so
-            # the detail is separated here and becomes the model, exactly as
-            # pass_worker._parse_speech_enhancer does for a two-pass run.
-            "speech_enhancer": _qwen_enhancer_backend,
-            "speech_enhancer_model": _qwen_enhancer_detail or getattr(args, 'qwen_enhancer_model', None),
-            "enhance_for_vad": getattr(args, 'enhance_for_vad', False),
-            # Speech segmentation / VAD
-            "speech_segmenter": _qwen_segmenter,
-            "segmenter_config": _resolved_segmenter_config or None,
-            # Adaptive Step-Down
-            "stepdown_enabled": getattr(args, 'qwen_stepdown', True),
-            # v1.9.0: Phase-8 nonverbal single-token line filter (default on)
-            "drop_nonverbal_lines": getattr(args, 'qwen_drop_nonverbal_lines', True),
-            # v1.9.4: anime-whisper lead-in silence; None keeps the pipeline default (200 ms, 0 with Silero)
-            **({"anime_leading_silence_ms": args.qwen_leading_silence}
-               if getattr(args, 'qwen_leading_silence', None) is not None else {}),
-            # Generator backend selection (v1.8.6+)
-            "generator_backend": getattr(args, 'qwen_generator', 'qwen3'),
-            # Qwen ASR
-            "model_id": getattr(args, 'qwen_model_id', 'Qwen/Qwen3-ASR-1.7B'),
-            "device": getattr(args, 'qwen_device', 'auto'),
-            "dtype": getattr(args, 'qwen_dtype', 'auto'),
-            "batch_size": getattr(args, 'qwen_batch_size', 1),
-            "max_new_tokens": getattr(args, 'qwen_max_tokens', 4096),
-            "language": (lambda _l: None if _l in (None, "auto", "") else _l)(getattr(args, 'qwen_language', 'Japanese')),
-            "timestamps": getattr(args, 'qwen_timestamps', 'word'),
-            "aligner_id": getattr(args, 'qwen_aligner', 'Qwen/Qwen3-ForcedAligner-0.6B'),
-            "context": getattr(args, 'qwen_context', ''),
-            "context_file": getattr(args, 'qwen_context_file', None),
-            "attn_implementation": getattr(args, 'qwen_attn', 'auto'),
-            # Timestamp resolution (v1.9.0 default: vad_only — no ForcedAligner)
-            "timestamp_mode": getattr(args, 'qwen_timestamp_mode', 'vad_only'),
-            # Japanese post-processing
-            "japanese_postprocess": getattr(args, 'qwen_japanese_postprocess', False),
-            "postprocess_preset": getattr(args, 'qwen_postprocess_preset', 'high_moan'),
-            # Subtitle regrouping (O1)
-            "regroup_mode": getattr(args, 'qwen_regroup', 'standard'),
-            # Temporal framing for assembly mode (GAP-5)
-            "qwen_framer": getattr(args, 'qwen_framer', 'vad-grouped'),
-            "framer_srt_path": getattr(args, 'qwen_framer_srt_path', None),
-            # Assembly text cleaner
-            "assembly_cleaner": getattr(args, 'qwen_assembly_cleaner', True),
-            # Generation safety controls
-            "repetition_penalty": getattr(args, 'qwen_repetition_penalty', 1.1),
-            "max_tokens_per_audio_second": getattr(args, 'qwen_max_tokens_per_second', 20.0),
-        }
-        # Pipeline-owned defaults: only forward when user explicitly sets a value
-        _scene_min = getattr(args, 'qwen_scene_min_duration', None)
-        if _scene_min is not None:
-            qwen_kwargs["scene_min_duration"] = _scene_min
-        _scene_max = getattr(args, 'qwen_scene_max_duration', None)
-        if _scene_max is not None:
-            qwen_kwargs["scene_max_duration"] = _scene_max
-        _scene_thr = getattr(args, 'qwen_scene_clustering_threshold', None)
-        if _scene_thr is not None:
-            qwen_kwargs["scene_clustering_threshold"] = _scene_thr
-        _max_grp = getattr(args, 'qwen_max_group_duration', None)
-        if _max_grp is not None:
-            qwen_kwargs["segmenter_max_group_duration"] = _max_grp
-        _chunk_thr = getattr(args, 'qwen_chunk_threshold', None)
-        if _chunk_thr is not None:
-            qwen_kwargs["segmenter_chunk_threshold"] = _chunk_thr
-        # v1.9.0: asymmetric VAD padding (pipeline owns default 100/200). Legacy
-        # --qwen-vad-padding maps symmetrically; explicit start/end win per-side.
-        _vad_pad_legacy = getattr(args, 'qwen_vad_padding', None)
-        if _vad_pad_legacy is not None:
-            qwen_kwargs["segmenter_start_pad_ms"] = max(0, int(_vad_pad_legacy))
-            qwen_kwargs["segmenter_end_pad_ms"] = max(0, int(_vad_pad_legacy))
-        _vad_start_pad = getattr(args, 'qwen_vad_start_pad', None)
-        if _vad_start_pad is not None:
-            qwen_kwargs["segmenter_start_pad_ms"] = max(0, int(_vad_start_pad))
-        _vad_end_pad = getattr(args, 'qwen_vad_end_pad', None)
-        if _vad_end_pad is not None:
-            qwen_kwargs["segmenter_end_pad_ms"] = max(0, int(_vad_end_pad))
-        _sd_init = getattr(args, 'qwen_stepdown_initial_group', None)
-        if _sd_init is not None:
-            qwen_kwargs["stepdown_initial_group"] = _sd_init
-        _sd_fb = getattr(args, 'qwen_stepdown_fallback_group', None)
-        if _sd_fb is not None:
-            qwen_kwargs["stepdown_fallback_group"] = _sd_fb
-        # When anime-whisper generator is selected, override ASR model defaults
-        # unless the user explicitly set them via CLI flags
-        _gen_backend = qwen_kwargs.get("generator_backend", "qwen3")
-        if _gen_backend == "anime-whisper":
-            # v1.9.0: per-sensitivity WhisperSeg VAD defaults (owner table, single
-            # source of truth). Balanced is the fallback for unknown sensitivity.
-            _aw_vad = anime_whisperseg_defaults(_qwen_sensitivity)
-            if not any(a.startswith('--qwen-model-id') for a in sys.argv):
-                qwen_kwargs["model_id"] = "litagin/anime-whisper"
-            if not any(a.startswith('--qwen-timestamp-mode') for a in sys.argv):
-                qwen_kwargs["timestamp_mode"] = "vad_only"
-            if not any(a.startswith('--qwen-assembly-cleaner') for a in sys.argv):
-                qwen_kwargs["assembly_cleaner"] = False
-            if not any(a.startswith('--qwen-stepdown') for a in sys.argv):
-                qwen_kwargs["stepdown_enabled"] = False
-            if not any(a.startswith('--qwen-chunk-threshold') for a in sys.argv):
-                qwen_kwargs["segmenter_chunk_threshold"] = _aw_vad["chunk_threshold_s"]
-            if not any(a.startswith('--qwen-max-group-duration') for a in sys.argv):
-                qwen_kwargs["segmenter_max_group_duration"] = _aw_vad["max_group_duration_s"]
-            # Per-sensitivity padding. The explicit pad flags (applied above) win;
-            # --qwen-vad-padding sets both sides symmetrically, so it gates both.
-            if not any(a.startswith(('--qwen-vad-start-pad', '--qwen-vad-padding')) for a in sys.argv):
-                qwen_kwargs["segmenter_start_pad_ms"] = int(_aw_vad["start_pad_ms"])
-            if not any(a.startswith(('--qwen-vad-end-pad', '--qwen-vad-padding')) for a in sys.argv):
-                qwen_kwargs["segmenter_end_pad_ms"] = int(_aw_vad["end_pad_ms"])
-        else:
-            # Qwen3-ASR + WhisperSeg: end pad 0 ms at every sensitivity (owner, 2026-10-09);
-            # config/chronosjav_vad.py. The explicit pad flags (applied above) win; read from
-            # args, not sys.argv, so an abbreviated flag (--qwen-vad-end 50) also counts.
-            from whisperjav.config.chronosjav_vad import chronosjav_end_pad_default
-            _end_pad_default = chronosjav_end_pad_default(_gen_backend, _qwen_segmenter)
-            if (_end_pad_default is not None and _vad_end_pad is None and _vad_pad_legacy is None):
-                qwen_kwargs["segmenter_end_pad_ms"] = _end_pad_default
-
-        pipeline = QwenPipeline(**qwen_kwargs)
         effective_mode = args.mode
     elif args.mode == "crispasr":
         # CrispASR standalone external-provider pipeline (docs/plans/crispasr_v190/08).
@@ -1870,6 +1884,8 @@ def process_files_sync(media_files: List[Dict], args: argparse.Namespace, resolv
                             ollama_max_tokens=getattr(args, 'ollama_max_tokens', None),
                             ollama_num_ctx=getattr(args, 'ollama_num_ctx', None),
                             max_retries=getattr(args, 'translate_max_retries', 3),
+                            temperature=args.translate_temperature,
+                            top_p=args.translate_top_p,
                             max_batch_size=getattr(args, 'translate_max_batch_size', 30),
                         )
 
@@ -2199,6 +2215,8 @@ def process_files_async(media_files: List[Dict], args: argparse.Namespace, resol
                                     n_gpu_layers=getattr(args, 'translate_gpu_layers', -1),
                                     endpoint=getattr(args, 'translate_endpoint', None),
                                     max_retries=getattr(args, 'translate_max_retries', 3),
+                                    temperature=args.translate_temperature,
+                                    top_p=args.translate_top_p,
                                     max_batch_size=getattr(args, 'translate_max_batch_size', 30),
                                     ollama_url=getattr(args, 'ollama_url', None),
                                     auto_confirm=getattr(args, 'yes', False),
@@ -2498,6 +2516,23 @@ def main():
         _mr = getattr(args, 'model_refresh_audio_minutes', None)
         if _mr is not None and _mr < 0:
             raise ValueError(f"--model-refresh-audio-minutes: expected 0 (never) or a positive number of minutes, got {_mr}")
+        for option in ('initial', 'fallback'):
+            group = getattr(args, f'qwen_stepdown_{option}_group', None)
+            if group is not None and (not math.isfinite(group) or group <= 0):
+                raise ValueError(f"--qwen-stepdown-{option}-group must be a positive number of seconds")
+        if args.translate:
+            if args.translate_max_batch_size < 1:
+                raise ValueError("--translate-max-batch-size must be at least 1")
+            if args.translate_max_retries < 0:
+                raise ValueError("--translate-max-retries must be at least 0")
+            if args.translate_gpu_layers < -1:
+                raise ValueError("--translate-gpu-layers must be at least -1")
+            if args.translate_temperature is not None and not 0 <= args.translate_temperature <= 2:
+                raise ValueError("--translate-temperature must be between 0 and 2")
+            if args.translate_top_p is not None and not 0 <= args.translate_top_p <= 1:
+                raise ValueError("--translate-top-p must be between 0 and 1")
+            if args.translate_provider == 'local-json' and args.ollama_num_ctx is not None and args.ollama_num_ctx < 512:
+                raise ValueError("Local JSON --ollama-num-ctx must be at least 512 tokens")
         # v1.9.5: Ensemble defaults for the passes the user left unset.
         apply_ensemble_pass_defaults(args)
         # S2/S9: balanced has no external segmenter any more (v1.9.2).
@@ -3077,6 +3112,8 @@ def main():
                 "max_batch_size": getattr(args, 'translate_max_batch_size', 30),
                 "max_retries": getattr(args, 'translate_max_retries', 3),
                 "gpu_layers": getattr(args, 'translate_gpu_layers', -1),
+                "temperature": args.translate_temperature,
+                "top_p": args.translate_top_p,
                 "stream": bool(getattr(args, 'stream', False)),
                 "title": getattr(args, 'translate_title', None) or None,
                 "actress": getattr(args, 'translate_actress', None) or None,
@@ -3108,6 +3145,20 @@ def main():
                 "transformers_two_pass": getattr(args, 'transformers_two_pass', False),
             }
         }
+        if args.mode == "qwen" and not args.ensemble and args.pipeline != "decoupled":
+            dump_data["qwen_config"] = _resolve_qwen_options(args)
+
+        if args.translate and args.translate_provider == "local-json":
+            from whisperjav.translate.local_json import local_json_prompt_budget
+            context_size = 8192 if args.ollama_num_ctx is None else args.ollama_num_ctx
+            dump_data["local_json_config"] = {
+                "context_size": context_size,
+                "prompt_budget": local_json_prompt_budget(context_size),
+                "max_batch_size": min(args.translate_max_batch_size, 8),
+                "temperature": 0.1 if args.translate_temperature is None else args.translate_temperature,
+                "gpu_layers": args.translate_gpu_layers if not args.translate_endpoint else None,
+            }
+
         # Add decoupled pipeline component info when applicable
         if getattr(args, 'pipeline', None) == "decoupled":
             dump_data["decoupled_components"] = {
@@ -3690,6 +3741,8 @@ def main():
                             n_gpu_layers=getattr(args, 'translate_gpu_layers', -1),
                             endpoint=getattr(args, 'translate_endpoint', None),
                             max_retries=getattr(args, 'translate_max_retries', 3),
+                            temperature=args.translate_temperature,
+                            top_p=args.translate_top_p,
                             max_batch_size=getattr(args, 'translate_max_batch_size', 30),
                             ollama_url=getattr(args, 'ollama_url', None),
                             auto_confirm=getattr(args, 'yes', False),

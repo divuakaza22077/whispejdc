@@ -23,4 +23,4 @@ jobs:
       - name: Lint changed Python files
         env:
           PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
-        run: python scripts/lint_changed.py --base "$PR_BASE_REF"
+        run: python scripts/lint_changed.py --base "refs/remotes/origin/$PR_BASE_REF"

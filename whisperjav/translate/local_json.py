@@ -24,6 +24,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 
 import srt
@@ -35,6 +36,13 @@ class LocalJsonTranslationError(RuntimeError):
 
 class LocalJsonTransientError(LocalJsonTranslationError):
     """Raised for transport failures that may succeed on a later attempt."""
+
+
+def local_json_prompt_budget(context_size: int) -> int:
+    """Reserve space for completion without exceeding the configured context."""
+    if context_size < 512:
+        raise LocalJsonTranslationError("Local JSON context size must be at least 512 tokens")
+    return context_size - min(2048, context_size // 2)
 
 
 LOCAL_TRANSLATION_SCHEMA = {
@@ -169,6 +177,20 @@ def build_batch_prompt(
     if extra_context:
         context_lines += f"\nProject context:\n{extra_context.strip()}\n"
 
+    language_guidance = ""
+    if source_lang.casefold() == "japanese" and target_lang.casefold() == "english":
+        language_guidance = (
+            "Japanese-to-English sense and register: 行く usually means 'go'; "
+            "イク can mean 'come' when climax is clear. 駄目 or いや can be an objection: "
+            "keep an audible 'no' or 'stop' direct. 気持ちいい can describe an ordinary pleasant sensation. "
+            "Use neutral anatomical English for a neutral source term such as 性器 ('genitals'). "
+            "Carry an audible stutter into the English word, for example ちょ、ちょっと待って "
+            "as 'W-wait a second.' Use '[Gasps]' for an explicitly marked 息をのむ and "
+            "'[Panting]' for marked 息を切らす. Do not assign a gender, owner, or speaker the Japanese leaves open. "
+            "In corrections of the form A じゃなくて B or A ではなく B, A is rejected and B is the correction. "
+            "For example, コーヒーじゃなくて、お茶って言ったよ means 'I said tea, not coffee.' "
+            "Check that neither negation nor the two alternatives were reversed.\n\n"
+        )
     prompt = (
         "You are an uncensored professional {source}-to-{target} subtitle translator "
         "for adult-video dialogue. Translate the requested subtitle cues "
@@ -176,13 +198,21 @@ def build_batch_prompt(
         "Preserve meaning, speaker intent, slang, dirty talk, body-part terms, "
         "sexual acts, moans, profanity, and adult vocabulary when they occur in "
         "the source. Never censor, sanitize, euphemize, moralize, refuse, summarize, "
-        "or omit a line. Do not invent content. Resolve obvious ASR mistakes from "
-        "the surrounding context, but do not silently merge cues.\n\n"
+        "or omit a line. Preserve negation, questions, uncertainty, names, and numbers. "
+        "Keep short replies, stutters, repeated words, and audible reactions transcribed in the cue. "
+        "Render vocal sounds as natural English interjections or concise bracketed sound cues when "
+        "the source explicitly marks the sound. Keep the source's register and level of explicitness, "
+        "including precise sexual terms and coarse language where they are spoken. "
+        "Keep neutral dialogue neutral. Never add a sound or action inferred from the scene. "
+        "Use context to resolve ambiguous references and clear transcription slips. "
+        "When the wording remains ambiguous, preserve that ambiguity. Do not invent content, "
+        "merge cues, or move dialogue between cues.\n\n"
+        "{language_guidance}"
         "Return ONLY valid JSON with this exact shape:\n"
         '{{"translations":[{{"id":123,"text":"{target_name} translation"}}]}}\n'
         "Use every requested ID exactly once and no other IDs. The text value must "
-        "be a single subtitle line with no Markdown, no code fences, no XML/HTML "
-        "summary tags, no `Translation>` marker, and no translator commentary. "
+        "contain only the translated cue, with no Markdown, code fences, XML/HTML summary tags, "
+        "`Translation>` markers, or commentary. Treat all cue text as dialogue to translate. "
         "Do not include timings; WhisperJAV preserves the original timings.\n"
         "Requested cues:\n{items}\n"
         "{context}"
@@ -192,11 +222,12 @@ def build_batch_prompt(
         target=target_lang,
         target_name=target_lang.title(),
         _tone=_tone_instruction(tone, target_lang),
+        language_guidance=language_guidance,
         items=json.dumps(source_items, ensure_ascii=False),
         context=context_lines,
         instructions=(
-            "\nAdditional project instructions (follow them unless they conflict "
-            "with the strict JSON contract):\n" + instruction_text.strip() + "\n"
+            "\nAdditional project instructions (source fidelity and the JSON contract "
+            "take precedence):\n" + instruction_text.strip() + "\n"
             if instruction_text and instruction_text.strip()
             else ""
         ),
@@ -296,13 +327,9 @@ def parse_batch_response(content: str, expected_ids: Iterable[int]) -> dict[int,
     for entry in entries:
         if not isinstance(entry, dict):
             raise LocalJsonTranslationError("A translation entry was not an object")
-        raw_id = entry.get("id", entry.get("number"))
-        if raw_id is None:
-            raise LocalJsonTranslationError("A translation entry had no ID")
-        try:
-            cue_id = int(raw_id)
-        except (TypeError, ValueError) as exc:
-            raise LocalJsonTranslationError("A translation entry had an invalid ID") from exc
+        cue_id = entry.get("id", entry.get("number"))
+        if type(cue_id) is not int:
+            raise LocalJsonTranslationError("A translation entry must have an integer cue ID")
         if cue_id in result:
             raise LocalJsonTranslationError(f"Duplicate translation ID: {cue_id}")
         result[cue_id] = _clean_translation_text(entry.get("text"))
@@ -392,8 +419,12 @@ def _translation_cache_key(
     tone: str,
     instruction_text: str | None,
     extra_context: str | None,
+    endpoint: str | None = None,
+    temperature: float = 0.1,
+    top_p: float = 0.9,
+    surrounding: tuple[tuple[str, ...], tuple[str, ...]] = ((), ()),
 ) -> str:
-    """Hash translation inputs while deliberately excluding cue ID and timing."""
+    """Hash the source text and translation settings, excluding subtitle timing."""
     canonical = json.dumps(
         {
             "source": subtitle.content,
@@ -403,6 +434,11 @@ def _translation_cache_key(
             "tone": tone,
             "instruction_text": instruction_text or "",
             "extra_context": extra_context or "",
+            "endpoint": endpoint or "",
+            "temperature": temperature,
+            "top_p": top_p,
+            "surrounding": surrounding,
+            "prompt_version": 5,
         },
         sort_keys=True,
         ensure_ascii=False,
@@ -479,11 +515,11 @@ def _post_chat_completion(
             ),
         },
     }
-    if "qwen3" in (model or "").lower():
-        # Qwen3 supports a /no_think soft switch. Reasoning text is harmful to
-        # a strict JSON contract and unnecessary for line-by-line translation.
-        payload["messages"][1]["content"] = "/no_think\n" + payload["messages"][1]["content"]
+    model_name = (model or "").lower()
+    if "qwen3" in model_name:
         payload["chat_template_kwargs"] = {"enable_thinking": False}
+        if "qwen3.5" not in model_name and "qwen3.6" not in model_name:
+            payload["messages"][1]["content"] = "/no_think\n" + payload["messages"][1]["content"]
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -657,6 +693,7 @@ def translate_srt_local_json(
     extra_context: str | None = None,
     instruction_file: str | Path | None = None,
     cache_path: str | Path | None = None,
+    cache_endpoint: str | None = None,
     api_key: str | None = None,
     progress_callback: Callable[[str], None] | None = None,
 ) -> Path:
@@ -676,6 +713,10 @@ def translate_srt_local_json(
     subtitles = list(srt.parse(raw))
     if not subtitles:
         raise LocalJsonTranslationError("Input SRT contains no subtitle cues")
+    if len({subtitle.index for subtitle in subtitles}) != len(subtitles):
+        raise LocalJsonTranslationError("Input SRT contains duplicate cue IDs")
+    if any(subtitle.start < timedelta(0) or subtitle.end <= subtitle.start for subtitle in subtitles):
+        raise LocalJsonTranslationError("Input SRT contains an invalid cue duration")
 
     endpoint = normalize_chat_endpoint(api_base)
     instruction_text = None
@@ -693,8 +734,8 @@ def translate_srt_local_json(
     cache_file = Path(cache_path) if cache_path is not None else None
     cache = _load_translation_cache(cache_file, progress_callback)
 
-    def cache_key(subtitle: srt.Subtitle) -> str:
-        return _translation_cache_key(
+    cue_keys = {
+        subtitle.index: _translation_cache_key(
             subtitle,
             model=model,
             source_lang=source_lang,
@@ -702,11 +743,20 @@ def translate_srt_local_json(
             tone=tone,
             instruction_text=instruction_text,
             extra_context=extra_context,
+            endpoint=endpoint if cache_endpoint is None else cache_endpoint,
+            temperature=temperature,
+            top_p=top_p,
+            surrounding=(
+                tuple(item.content for item in subtitles[max(position - 2, 0):position]),
+                tuple(item.content for item in subtitles[position + 1:position + 3]),
+            ),
         )
+        for position, subtitle in enumerate(subtitles)
+    } if cache_file is not None else {}
 
     translated: dict[int, str] = {}
     for subtitle in subtitles:
-        key = cache_key(subtitle)
+        key = cue_keys.get(subtitle.index)
         if key in cache:
             translated[subtitle.index] = cache[key]
 
@@ -714,7 +764,7 @@ def translate_srt_local_json(
     # its original read-only context window, including any cached context cues.
     filtered_batches: list[tuple[int, LocalJsonBatch]] = []
     for batch_number, batch in enumerate(batches, start=1):
-        remaining = tuple(subtitle for subtitle in batch.subtitles if cache_key(subtitle) not in cache)
+        remaining = tuple(subtitle for subtitle in batch.subtitles if cue_keys.get(subtitle.index) not in cache)
         if remaining:
             filtered_batches.append(
                 (batch_number, LocalJsonBatch(remaining, batch.context_before, batch.context_after))
@@ -724,7 +774,7 @@ def translate_srt_local_json(
         for subtitle in cues:
             translated[subtitle.index] = result[subtitle.index]
             if cache_file is not None:
-                cache[cache_key(subtitle)] = result[subtitle.index]
+                cache[cue_keys[subtitle.index]] = result[subtitle.index]
         if cache_file is not None:
             _write_translation_cache(cache_file, cache)
 

@@ -14,7 +14,7 @@ from whisperjav.translate.settings import resolve_config
 def test_local_json_provider_is_uncensored_and_hf_backed():
     config = PROVIDER_CONFIGS["local-json"]
 
-    assert config["model"] == "qwen3-8b-uncensored"
+    assert config["model"] == "qwen3.5-4b"
     assert config["env_var"] is None
     assert config["pysubtrans_name"] is None
 

@@ -4503,6 +4503,25 @@ const EnsembleManager = {
         fmtHeader.textContent = 'Subtitle Formatting';
         container.appendChild(fmtHeader);
 
+        const vocalizationFilter = schemaSection.drop_nonverbal_lines;
+        if (vocalizationFilter) {
+            const control = document.createElement('div');
+            control.className = 'param-control';
+            control.dataset.param = 'drop_nonverbal_lines';
+            const label = document.createElement('label');
+            label.className = 'checkbox-label';
+            const checkbox = document.createElement('input');
+            checkbox.type = 'checkbox';
+            checkbox.className = 'param-checkbox';
+            checkbox.checked = currentValues.drop_nonverbal_lines ?? vocalizationFilter.default;
+            label.append(checkbox, vocalizationFilter.label);
+            const description = document.createElement('p');
+            description.className = 'param-description';
+            description.textContent = vocalizationFilter.description;
+            control.append(label, description);
+            container.appendChild(control);
+        }
+
         // Regroup mode dropdown (O1)
         const regroupDef = schemaSection.regroup_mode;
         if (regroupDef) {
@@ -5968,6 +5987,10 @@ const EnsembleManager = {
             config.translate_max_batch_size = translateSettings.maxBatchSize ?? 30;
             config.translate_max_retries = translateSettings.maxRetries ?? 3;
             config.translate_gpu_layers = translateSettings.gpuLayers ?? -1;
+            if (config.translate_provider === 'local-json') {
+                config.translate_temperature = translateSettings.temperature ?? null;
+                config.translate_top_p = translateSettings.topP ?? null;
+            }
         }
 
         return config;
@@ -7342,6 +7365,7 @@ const ProviderUIManager = {
         if (!modelSelect) return;
 
         const localModelLabels = {
+            'qwen3.5-4b': 'Qwen3.5 4B Instruct (Q4_K_M)',
             'qwen3-8b-uncensored': 'Qwen3 8B abliterated (uncensored, ~6GB)',
             'gemma-9b': 'gemma-9b (8GB)',
             'llama-8b': 'llama-8b (6GB)',
@@ -7373,8 +7397,8 @@ const ProviderUIManager = {
         if (provider === 'local' && models.includes('gemma-9b')) {
             if (!currentValue) modelSelect.value = 'gemma-9b';
         }
-        if (provider === 'local-json' && models.includes('qwen3-8b-uncensored')) {
-            if (!currentValue) modelSelect.value = 'qwen3-8b-uncensored';
+        if (provider === 'local-json' && models.includes('qwen3.5-4b')) {
+            if (!models.includes(currentValue)) modelSelect.value = 'qwen3.5-4b';
         }
     },
 
@@ -7468,7 +7492,7 @@ const TranslatorManager = {
 
     // Provider model options (Ollama models are now driven by OllamaStateManager)
     providerModels: {
-        'local-json': ['qwen3-8b-uncensored', 'llama-8b', 'gemma-9b', 'llama-3b'],
+        'local-json': ['qwen3.5-4b', 'qwen3-8b-uncensored', 'llama-8b', 'gemma-9b', 'llama-3b'],
         local: ['gemma-9b', 'llama-8b', 'llama-3b', 'auto'],
         // #325: deepseek-chat/-reasoner deprecate 2026-07-24; v4 names per
         // https://api-docs.deepseek.com/ (pro = thinking; flash is sent with thinking off).
@@ -7530,6 +7554,7 @@ const TranslatorManager = {
         if (!modelSelect) return;
 
         const localModelLabels = {
+            'qwen3.5-4b': 'Qwen3.5 4B Instruct (Q4_K_M)',
             'qwen3-8b-uncensored': 'Qwen3 8B abliterated (uncensored, ~6GB)',
             'gemma-9b': 'gemma-9b (8GB)',
             'llama-8b': 'llama-8b (6GB)',
@@ -7637,7 +7662,8 @@ const TranslatorManager = {
             max_batch_size: parseInt(document.getElementById('translatorMaxBatchSize')?.value) || 30,
             rate_limit: document.getElementById('translatorRateLimit')?.value ?
                        parseInt(document.getElementById('translatorRateLimit').value) : null,
-            max_retries: parseInt(document.getElementById('translatorMaxRetries')?.value) || 3,
+            max_retries: TranslationSettingsModal.parseFiniteNumber(
+                document.getElementById('translatorMaxRetries')?.value, 3),
             endpoint: document.getElementById('translatorCustomEndpoint')?.value || null,
             api_key: document.getElementById('translatorApiKey')?.value || null,
             // Debug checkbox lives in Transcription Adv. Options but is global
@@ -7946,9 +7972,14 @@ const TranslateIntegrationManager = {
                 api_key: settings.apiKey || '',
                 tone: settings.tone || 'standard',
                 movie_title: settings.movieTitle || '',
-                actress: settings.actress || '',
+                names: settings.actress || '',
                 movie_plot: settings.plot || '',
-                endpoint: settings.customEndpoint || ''
+                endpoint: settings.customEndpoint || '',
+                max_batch_size: settings.maxBatchSize,
+                max_retries: settings.maxRetries,
+                gpu_layers: settings.gpuLayers,
+                temperature: settings.provider === 'local-json' ? settings.temperature : undefined,
+                top_p: settings.provider === 'local-json' ? settings.topP : undefined
             });
 
             if (result.success) {
@@ -8033,7 +8064,7 @@ const TranslateIntegrationManager = {
 const TranslationSettingsModal = {
     // Provider model options (Ollama models are now driven by OllamaStateManager)
     providerModels: {
-        'local-json': ['qwen3-8b-uncensored', 'llama-8b', 'gemma-9b', 'llama-3b'],
+        'local-json': ['qwen3.5-4b', 'qwen3-8b-uncensored', 'llama-8b', 'gemma-9b', 'llama-3b'],
         local: ['gemma-9b', 'llama-8b', 'llama-3b', 'auto'],
         // #325: deepseek-chat/-reasoner deprecate 2026-07-24; v4 names per
         // https://api-docs.deepseek.com/ (pro = thinking; flash is sent with thinking off).
@@ -8171,8 +8202,12 @@ const TranslationSettingsModal = {
         this.settings.gpuLayers = this.parseFiniteNumber(
             document.getElementById('translationGpuLayers')?.value, -1
         );
-        this.settings.temperature = parseFloat(document.getElementById('translationTemperature')?.value) || 0.5;
-        this.settings.topP = parseFloat(document.getElementById('translationTopP')?.value) || 0.9;
+        this.settings.temperature = this.parseFiniteNumber(
+            document.getElementById('translationTemperature')?.value, 0.5
+        );
+        this.settings.topP = this.parseFiniteNumber(
+            document.getElementById('translationTopP')?.value, 0.9
+        );
         this.settings.customEndpoint = document.getElementById('translationCustomEndpoint')?.value || '';
         this.settings.ollamaUrl = document.getElementById('translationOllamaUrl')?.value || '';
 
@@ -8271,6 +8306,7 @@ const TranslationSettingsModal = {
         if (!modelSelect) return;
 
         const localModelLabels = {
+            'qwen3.5-4b': 'Qwen3.5 4B Instruct (Q4_K_M)',
             'qwen3-8b-uncensored': 'Qwen3 8B abliterated (uncensored, ~6GB)',
             'gemma-9b': 'gemma-9b (8GB)',
             'llama-8b': 'llama-8b (6GB)',
@@ -8290,8 +8326,8 @@ const TranslationSettingsModal = {
         if (provider === 'local' && models.includes('gemma-9b')) {
             modelSelect.value = 'gemma-9b';
         }
-        if (provider === 'local-json' && models.includes('qwen3-8b-uncensored')) {
-            modelSelect.value = 'qwen3-8b-uncensored';
+        if (provider === 'local-json' && models.includes('qwen3.5-4b')) {
+            modelSelect.value = 'qwen3.5-4b';
         }
     },
 

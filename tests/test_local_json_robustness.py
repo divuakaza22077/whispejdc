@@ -578,6 +578,11 @@ def test_cache_key_is_canonical_sha1_and_excludes_cue_identity():
             "tone": "standard",
             "instruction_text": "Use direct wording.",
             "extra_context": "A project title.",
+            "endpoint": "",
+            "temperature": 0.1,
+            "top_p": 0.9,
+            "surrounding": ((), ()),
+            "prompt_version": 5,
         },
         sort_keys=True,
         ensure_ascii=False,
@@ -669,9 +674,17 @@ def test_cache_filtering_precedes_budget_fit_and_retains_read_only_context(monke
         "tone": "standard",
         "instruction_text": None,
         "extra_context": None,
+        "endpoint": "http://127.0.0.1:1234/v1/chat/completions",
     }
     entries = {
-        local_json._translation_cache_key(subtitles[position], **cache_kwargs): "Cached line."
+        local_json._translation_cache_key(
+            subtitles[position],
+            surrounding=(
+                tuple(cue.content for cue in subtitles[max(position - 2, 0):position]),
+                tuple(cue.content for cue in subtitles[position + 1:position + 3]),
+            ),
+            **cache_kwargs,
+        ): "Cached line."
         for position in (0, 1, 4, 5)
     }
     cache.write_text(json.dumps({"version": 1, "entries": entries}, ensure_ascii=False), encoding="utf-8")

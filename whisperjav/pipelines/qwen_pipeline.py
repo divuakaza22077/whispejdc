@@ -175,7 +175,7 @@ class QwenPipeline(BasePipeline):
 
         # Adaptive Step-Down
         stepdown_enabled: bool = True,
-        stepdown_initial_group: float = 6.0,
+        stepdown_initial_group: float | None = None,
         stepdown_fallback_group: float = 6.0,
 
         # Generation safety controls
@@ -472,9 +472,17 @@ class QwenPipeline(BasePipeline):
             if self.generator_backend in ("anime-whisper", "qwen3"):
                 _framer_segmenter_config["start_pad_ms"] = self.segmenter_start_pad_ms
                 _framer_segmenter_config["end_pad_ms"] = self.segmenter_end_pad_ms
+            initial_group = self.segmenter_max_group_duration
+            if (
+                self.stepdown_enabled
+                and self.timestamp_mode != TimestampMode.VAD_ONLY
+                and cfg["use_aligner"]
+                and self.stepdown_initial_group is not None
+            ):
+                initial_group = self.stepdown_initial_group
             framer_kwargs = {
                 "segmenter_backend": self.segmenter_backend,
-                "max_group_duration_s": self.segmenter_max_group_duration,
+                "max_group_duration_s": initial_group,
                 "chunk_threshold_s": self.segmenter_chunk_threshold,
                 "segmenter_config": _framer_segmenter_config,
             }
@@ -1143,7 +1151,7 @@ class QwenPipeline(BasePipeline):
         # solely of moaning/breathing/sucking kana with no real dialogue.
         # Runs after the single-token NonverbalLineFilter for broader coverage.
         nonlinguistic_stats = None
-        if num_subtitles > 0:
+        if self.drop_nonverbal_lines and num_subtitles > 0:
             from whisperjav.modules.subtitle_pipeline.cleaners.nonlinguistic_utterance_filter import (
                 NonlinguisticUtteranceFilter,
             )

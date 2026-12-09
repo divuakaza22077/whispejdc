@@ -360,18 +360,15 @@ def parse_real_argv(argv):
 
 
 def dump_command(argv, dump_path):
-    without_ensemble = list(argv)
-    without_ensemble.remove("--ensemble")
     return [
         sys.executable,
         "-X",
         "utf8",
         "-m",
         "whisperjav.main",
-        "--ensemble",
         "--dump-params",
         str(dump_path),
-        *without_ensemble,
+        *argv,
     ]
 
 
@@ -408,6 +405,8 @@ def expected_dump_translation(args):
         "max_batch_size": args.translate_max_batch_size,
         "max_retries": args.translate_max_retries,
         "gpu_layers": args.translate_gpu_layers,
+        "temperature": args.translate_temperature,
+        "top_p": args.translate_top_p,
         "stream": bool(args.stream),
         "title": args.translate_title or None,
         "actress": args.translate_actress or None,
@@ -791,6 +790,8 @@ def test_dump_does_not_import_model_runtimes(tmp_path):
         "max_batch_size": 30,
         "max_retries": 3,
         "gpu_layers": -1,
+        "temperature": None,
+        "top_p": None,
         "stream": False,
         "title": None,
         "actress": None,
@@ -798,3 +799,26 @@ def test_dump_does_not_import_model_runtimes(tmp_path):
     }
     assert dump["ensemble_config"]["pass1"]["qwen_params"] is None
     assert dump["ensemble_config"]["pass2"]["qwen_params"] is None
+
+
+def test_single_pass_qwen_dump_resolves_vad_and_alignment(tmp_path):
+    completed, dump_path = run_dump(
+        ["--mode", "qwen", "--qwen-segmenter", "firered-vad",
+         "--qwen-timestamp-mode", "aligner_vad_fallback", "--qwen-stepdown-initial-group", "4.5"],
+        tmp_path,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    config = json.loads(dump_path.read_text(encoding="utf-8"))["qwen_config"]
+    assert config["segmenter_config"]["max_speech_duration_s"] == 4
+    assert config["timestamp_mode"] == "aligner_vad_fallback"
+    assert config["stepdown_initial_group"] == 4.5
+
+
+def test_dump_rejects_non_object_qwen_parameters(tmp_path):
+    completed, dump_path = run_dump(
+        ["--ensemble", "--pass1-pipeline", "qwen", "--pass1-qwen-params", "[1]"],
+        tmp_path,
+    )
+    assert completed.returncode != 0
+    assert "--pass1-qwen-params must be a JSON object" in completed.stdout + completed.stderr
+    assert not dump_path.exists()

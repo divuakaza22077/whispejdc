@@ -261,14 +261,5 @@ def patch_hf_hub_downloads():
     )
     huggingface_hub.hf_hub_download = _patched_hf_hub
 
-    # Also patch faster_whisper.utils which imports huggingface_hub at module level
-    try:
-        import faster_whisper.utils as fw_utils
-        if hasattr(fw_utils, "huggingface_hub"):
-            fw_utils.huggingface_hub.snapshot_download = _patched_snapshot
-            fw_utils.huggingface_hub.hf_hub_download = _patched_hf_hub
-    except ImportError:
-        pass
-
     _patched = True
     logger.debug("HuggingFace Hub download resilience patch applied")

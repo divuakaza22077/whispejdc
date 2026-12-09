@@ -81,7 +81,7 @@ PROVIDER_CONFIGS = {
     },
     'local-json': {
         'pysubtrans_name': None,      # Direct SRT JSON path; does not use PySubtrans
-        'model': 'qwen3-8b-uncensored',
+        'model': 'qwen3.5-4b',
         'env_var': None,
         'display_name': 'Local JSON (uncensored)',
         'supports_conversation': True,

@@ -279,12 +279,8 @@ def split_frame_to_words(
             regions are merged. The audio frame itself is unchanged; this
             only affects display timing.
 
-            With speech regions, each chunk targets a minimum display
-            duration of 0.2 s. This is best-effort: the extension yields to
-            the next chunk's start (no overlap) and the frame end. The hard
-            invariant is positive duration (end > start) for every chunk
-            whenever total merged speech duration > 0; the 0.2 s target may
-            be shortened by those caps.
+            The final chunk ends at the last speech boundary. Display-duration
+            policies belong to subtitle hardening, after timing reconstruction.
 
     Returns:
         List of ``{'word': str, 'start': float, 'end': float}`` dicts.
@@ -354,9 +350,7 @@ def split_frame_to_words(
 
         if len(chunks) == 1:
             single_start = map_chunk_start(0.0)
-            single_end = map_chunk_end(speech_duration)
-            if single_end - single_start < 0.2:
-                single_end = min(single_start + 0.2, float(end))
+            single_end = intervals[-1][1]
             return [{"word": chunks[0], "start": single_start, "end": single_end}]
     else:
         speech_duration = end - start
@@ -384,18 +378,6 @@ def split_frame_to_words(
             chunk_end = map_chunk_end(speech_cursor + chunk_duration)
         words.append({"word": chunk, "start": chunk_start, "end": chunk_end})
         speech_cursor += chunk_duration
-
-    if intervals:
-        # Minimum display duration (best-effort 0.2 s), applied after mapping.
-        # The extension yields to the next chunk's start and the frame end;
-        # positive duration is the invariant (chunk starts strictly increase
-        # and lie below the final speech end, which is <= frame end).
-        for i, word in enumerate(words):
-            if word["end"] - word["start"] < 0.2:
-                cap = float(end)
-                if i < len(words) - 1:
-                    cap = min(cap, words[i + 1]["start"])
-                word["end"] = min(word["start"] + 0.2, cap)
 
     return words
 

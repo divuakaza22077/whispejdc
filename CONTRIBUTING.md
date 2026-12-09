@@ -64,16 +64,15 @@ python -m pip install -e ".[dev]"
 Use Python 3.12.10, the controller-verified environment version. Optional extras
 are declared in `pyproject.toml`, including `cli`, `gui`, `translate`, `llm`,
 `enhance`, `huggingface`, `whisperseg`, `whisperseg-gpu`, `qwen`, `analysis`,
-`dev`, and combined feature extras. The controller-provided
-`requirements-lock.txt` is a pragmatic installed-version constraints snapshot,
-not a cross-platform hash lock. Direct VCS dependencies remain in
-`pyproject.toml`.
+`dev`, and combined feature extras. Direct VCS dependencies are declared in
+`pyproject.toml`. The repository also includes a `uv.lock` for uv-based installs.
 
 For CUDA 12.8, install the matched PyTorch pair before the project extras:
 
 ```bash
 python -m pip install torch==2.11.0+cu128 torchaudio==2.11.0+cu128 --index-url https://download.pytorch.org/whl/cu128
-python -m pip install -e ".[qwen,translate,dev]" -c requirements-lock.txt
+python -m pip install -e ".[cli,gui,qwen,translate,dev]"
+python -m pip check
 ```
 
 ### Code Style

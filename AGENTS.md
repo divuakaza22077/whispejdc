@@ -38,16 +38,15 @@ Use Python 3.12.10 for the controller-verified environment. Create and activate 
 virtual environment using the normal `venv` commands for your platform. Install
 the extras declared in `pyproject.toml` as needed: `cli`, `gui`, `translate`,
 `llm`, `enhance`, `huggingface`, `whisperseg`, `whisperseg-gpu`, `qwen`,
-`analysis`, `dev`, and the documented combined extras. The controller-provided
-`requirements-lock.txt` is a constraints snapshot used to constrain installation,
-not a cross-platform, hash-pinned lock. It records pragmatic installed versions;
-direct VCS dependencies continue to be declared in `pyproject.toml`.
+`analysis`, `dev`, and the documented combined extras. The repository includes
+`uv.lock`. Direct VCS dependencies are declared in `pyproject.toml`.
 
 For CUDA 12.8, install the matched PyTorch pair first, then the project extras:
 
 ```bash
 python -m pip install torch==2.11.0+cu128 torchaudio==2.11.0+cu128 --index-url https://download.pytorch.org/whl/cu128
-python -m pip install -e ".[qwen,translate,dev]" -c requirements-lock.txt
+python -m pip install -e ".[cli,gui,qwen,translate,dev]"
+python -m pip check
 ```
 
 Run tests one file per process with `python scripts/run_tests.py`. Use

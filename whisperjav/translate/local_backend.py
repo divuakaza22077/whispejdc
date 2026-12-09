@@ -171,6 +171,12 @@ _keep_server_log: bool = False  # Set when something has pointed the user at the
 # These models have content filters removed for unrestricted translation
 # VRAM estimates include model + 8K context KV cache
 MODEL_REGISTRY = {
+    'qwen3.5-4b': {
+        'repo': 'unsloth/Qwen3.5-4B-GGUF',
+        'file': 'Qwen3.5-4B-Q4_K_M.gguf',
+        'vram_gb': 4.5,
+        'desc': 'Qwen3.5 4B Instruct, Q4_K_M',
+    },
     'qwen3-8b-uncensored': {
         'repo': 'mradermacher/Qwen3-8B-abliterated-GGUF',
         'file': 'Qwen3-8B-abliterated.Q4_K_M.gguf',
@@ -1412,6 +1418,11 @@ def ensure_model_downloaded(model_id: str) -> Path:
 
     Provides user feedback about download progress since models are large (2-6GB).
     """
+    local_path = Path(model_id).expanduser()
+    if local_path.suffix.casefold() == ".gguf":
+        if not local_path.is_file():
+            raise FileNotFoundError(f"GGUF model file not found: {local_path}")
+        return local_path.resolve()
     if model_id not in MODEL_REGISTRY:
         valid = list(MODEL_REGISTRY.keys())
         raise ValueError(f"Unknown model: {model_id}. Valid: {valid}")
@@ -1424,13 +1435,14 @@ def ensure_model_downloaded(model_id: str) -> Path:
 
     # Check if model is already cached
     cached_path = try_to_load_from_cache(repo_id=repo_id, filename=filename)
-    if cached_path is not None:
+    if isinstance(cached_path, str):
         logger.info(f"Model already cached: {filename}")
         return Path(cached_path)
 
     # Model needs to be downloaded - inform user
     # Estimate sizes based on quantization (Q4_K_M ≈ 0.5 bytes/param)
     size_estimates = {
+        'qwen3.5-4b': '~2.7 GB',
         'qwen3-8b-uncensored': '~5.0 GB',
         'llama-3b': '~2.0 GB',
         'llama-8b': '~4.7 GB',

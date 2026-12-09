@@ -319,6 +319,8 @@ def translate_with_config(
         if not Path(instruction_file).exists():
             raise FileNotFoundError(f"Instruction file not found: {instruction_file}")
         resolved_instruction_file = instruction_file
+    elif provider == 'local-json':
+        resolved_instruction_file = None
     else:
         resolved_instruction_file = _resolve_instruction_file(tone)
 
@@ -388,7 +390,7 @@ def translate_with_config(
         # still reused, but WhisperJAV owns cue IDs and timings end-to-end.
         if provider == 'local-json':
             from .local_backend import start_local_server, stop_local_server
-            from .local_json import translate_srt_local_json
+            from .local_json import local_json_prompt_budget, translate_srt_local_json
 
             print(f"\n[SERVICE] Local JSON translation mode", file=sys.stderr)
             print(
@@ -396,8 +398,8 @@ def translate_with_config(
                 "model output is required to be strict JSON.",
                 file=sys.stderr,
             )
-            n_ctx = ollama_num_ctx or 8192
-            json_prompt_budget = max(1024, int(n_ctx) - 2048)
+            n_ctx = 8192 if ollama_num_ctx is None else ollama_num_ctx
+            json_prompt_budget = local_json_prompt_budget(n_ctx)
             json_cache_path = resolved_output_path.with_name(
                 resolved_output_path.name + ".cache.json"
             )
@@ -448,6 +450,7 @@ def translate_with_config(
                     max_retries=max_retries,
                     instruction_file=resolved_instruction_file,
                     cache_path=json_cache_path,
+                    cache_endpoint=None if endpoint else "bundled-llama",
                     api_key=resolved_api_key or None,
                     extra_context=extra_context,
                     progress_callback=progress_callback,

@@ -205,12 +205,19 @@ class Qwen3ForcedAlignerAdapter:
         # Post-process each result: merge punctuation from master text
         alignment_results = []
         for i, (raw, master_text) in enumerate(zip(raw_results, texts)):
-            if raw is None or not master_text.strip():
-                # No alignment for empty/silent scenes
+            if not master_text.strip():
                 alignment_results.append(
                     AlignmentResult(
                         words=[],
                         metadata={"scene_index": i, "skipped": True},
+                    )
+                )
+                continue
+            if raw is None:
+                alignment_results.append(
+                    AlignmentResult(
+                        words=[],
+                        metadata={"scene_index": i, "aligner": "qwen3", "invalid_alignment": True},
                     )
                 )
                 continue
