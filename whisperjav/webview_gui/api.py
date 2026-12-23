@@ -2644,7 +2644,7 @@ class WhisperJAVAPI:
                         "type": "checkbox",
                         "label": "Filter standalone vocalizations",
                         "description": "Turn off to keep short replies, breaths, moans, and other vocalizations in the Japanese subtitles.",
-                        "default": True,
+                        "default": generator_backend != "qwen3",
                     },
                     "regroup_mode": {
                         "type": "dropdown",
@@ -3176,6 +3176,8 @@ class WhisperJAVAPI:
                 if qwen1_params.get('aligner_backend') == 'none':
                     qwen1_params['timestamp_mode'] = 'vad_only'
                     qwen1_params['stepdown'] = False
+            if pass1.get('pipeline') == 'qwen':
+                qwen1_params.setdefault('drop_nonverbal_lines', False)
             if qwen1_params:
                 args += ["--pass1-qwen-params", json.dumps(qwen1_params)]
         else:
@@ -3305,6 +3307,8 @@ class WhisperJAVAPI:
                     if qwen2_params.get('aligner_backend') == 'none':
                         qwen2_params['timestamp_mode'] = 'vad_only'
                         qwen2_params['stepdown'] = False
+                if pass2.get('pipeline') == 'qwen':
+                    qwen2_params.setdefault('drop_nonverbal_lines', False)
                 if qwen2_params:
                     args += ["--pass2-qwen-params", json.dumps(qwen2_params)]
             else:

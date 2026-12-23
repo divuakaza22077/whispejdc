@@ -223,6 +223,14 @@ def translate_with_config(
     auto_confirm: bool = False,
     ollama_max_tokens: Optional[int] = None,
     ollama_num_ctx: Optional[int] = None,
+    *,
+    min_p: Optional[float] = None,
+    top_k: Optional[int] = None,
+    repeat_penalty: Optional[float] = None,
+    dry_multiplier: Optional[float] = None,
+    thinking: Optional[str] = None,
+    glossary_file: Optional[str] = None,
+    rolling_context: Optional[bool] = None,
 ) -> Optional[Path]:
     """
     Translate subtitle file with full configuration resolution.
@@ -254,6 +262,13 @@ def translate_with_config(
         extra_context: Additional context for translation (movie title, etc.)
         progress_callback: Optional callback for progress updates
         endpoint: Custom API endpoint URL (for OpenAI-compatible APIs)
+        min_p: Local JSON minimum relative probability
+        top_k: Local JSON maximum number of candidate tokens
+        repeat_penalty: Local JSON token repetition penalty
+        dry_multiplier: Local JSON DRY sequence repetition penalty
+        thinking: Local JSON thinking mode (auto, off, on, server)
+        glossary_file: Local JSON glossary path
+        rolling_context: Carry accepted local JSON translations into later batches
 
     Returns:
         Path to translated file, or None on failure
@@ -329,13 +344,29 @@ def translate_with_config(
     resolved_max_batch_size = max_batch_size if max_batch_size is not None else settings.get('max_batch_size', 30)
 
     # Build provider options
-    provider_options = _build_provider_options(
-        tone=tone,
-        temperature=temperature,
-        top_p=top_p,
-        settings_model_params=settings.get('model_params'),
-        settings_tone=settings.get('tone')
-    )
+    if provider == 'local-json':
+        from .local_json import resolve_local_json_options
+        try:
+            provider_options = resolve_local_json_options(
+                settings.get('model_params'),
+                temperature=temperature,
+                top_p=top_p,
+                min_p=min_p,
+                top_k=top_k,
+                repeat_penalty=repeat_penalty,
+                dry_multiplier=dry_multiplier,
+                thinking=thinking,
+            )
+        except ValueError as exc:
+            raise ConfigurationError(str(exc)) from exc
+    else:
+        provider_options = _build_provider_options(
+            tone=tone,
+            temperature=temperature,
+            top_p=top_p,
+            settings_model_params=settings.get('model_params'),
+            settings_tone=settings.get('tone')
+        )
     # #444 (owner, 2026-10-06): a custom server keeps its own temperature unless one is
     # given explicitly; the tone default is not sent (core.apply_server_temperature_patch).
     if provider == 'custom' and temperature is None:
@@ -404,7 +435,6 @@ def translate_with_config(
                 resolved_output_path.name + ".cache.json"
             )
             json_batch_size = min(max(1, int(resolved_max_batch_size)), 8)
-            json_temperature = 0.1 if temperature is None else float(temperature)
             print(f"[SERVICE]   JSON prompt budget: {json_prompt_budget} tokens", file=sys.stderr)
             print(f"[SERVICE]   Translation cache: {json_cache_path}", file=sys.stderr)
             if json_batch_size != resolved_max_batch_size:
@@ -445,10 +475,14 @@ def translate_with_config(
                     tone=tone,
                     max_batch_size=json_batch_size,
                     max_prompt_tokens=json_prompt_budget,
-                    temperature=json_temperature,
-                    top_p=provider_options.get('top_p', 0.9),
+                    **provider_options,
                     max_retries=max_retries,
                     instruction_file=resolved_instruction_file,
+                    glossary_file=glossary_file or settings.get('glossary_file'),
+                    rolling_context=(
+                        rolling_context if rolling_context is not None
+                        else settings.get('rolling_context')
+                    ),
                     cache_path=json_cache_path,
                     cache_endpoint=None if endpoint else "bundled-llama",
                     api_key=resolved_api_key or None,

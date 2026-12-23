@@ -17,6 +17,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import re
 import tempfile
 import time
@@ -29,6 +30,8 @@ from pathlib import Path
 
 import srt
 
+from .local_context import DEFAULTS, hints, load_glossary
+
 
 class LocalJsonTranslationError(RuntimeError):
     """Raised when a local model cannot satisfy the translation contract."""
@@ -36,6 +39,57 @@ class LocalJsonTranslationError(RuntimeError):
 
 class LocalJsonTransientError(LocalJsonTranslationError):
     """Raised for transport failures that may succeed on a later attempt."""
+
+
+LOCAL_JSON_TEMPERATURE = 0.35
+_SCENE_GAP = timedelta(seconds=12)
+_OPTIONAL_SAMPLERS = ("min_p", "top_k", "repeat_penalty", "dry_multiplier")
+LOCAL_JSON_THINKING_MODES = ("auto", "off", "on", "server")
+
+
+def resolve_local_json_options(
+    settings: dict | None = None, **explicit
+) -> dict[str, float | int | str]:
+    """Resolve and validate local settings without overwriting native sampler defaults."""
+    settings = settings or {}
+    defaults = {"temperature": LOCAL_JSON_TEMPERATURE, "top_p": 0.9, "thinking": "auto"}
+    options: dict[str, float | int | str] = {}
+    for name in (*defaults, *_OPTIONAL_SAMPLERS):
+        value = explicit.get(name)
+        if value is None:
+            value = settings.get(name)
+        if value is None:
+            value = defaults.get(name)
+        if value is None:
+            continue
+        flag = "--" + name.replace("_", "-")
+        if name == "thinking":
+            if value not in LOCAL_JSON_THINKING_MODES:
+                raise ValueError(f"{flag} must be one of {', '.join(LOCAL_JSON_THINKING_MODES)}")
+            options[name] = value
+            continue
+
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"{flag} must be numeric") from exc
+        if not math.isfinite(number):
+            raise ValueError(f"{flag} must be finite")
+        if name == "top_k":
+            if number < 0 or not number.is_integer():
+                raise ValueError(f"{flag} must be a nonnegative integer")
+            options[name] = int(number)
+            continue
+        if name in ("min_p", "top_p") and not 0 <= number <= 1:
+            raise ValueError(f"{flag} must be between 0 and 1")
+        if name == "temperature" and not 0 <= number <= 2:
+            raise ValueError(f"{flag} must be between 0 and 2")
+        if name == "repeat_penalty" and number <= 0:
+            raise ValueError(f"{flag} must be positive")
+        if name == "dry_multiplier" and number < 0:
+            raise ValueError(f"{flag} must be nonnegative")
+        options[name] = number
+    return options
 
 
 def local_json_prompt_budget(context_size: int) -> int:
@@ -180,16 +234,11 @@ def build_batch_prompt(
     language_guidance = ""
     if source_lang.casefold() == "japanese" and target_lang.casefold() == "english":
         language_guidance = (
-            "Japanese-to-English sense and register: 行く usually means 'go'; "
-            "イク can mean 'come' when climax is clear. 駄目 or いや can be an objection: "
-            "keep an audible 'no' or 'stop' direct. 気持ちいい can describe an ordinary pleasant sensation. "
-            "Use neutral anatomical English for a neutral source term such as 性器 ('genitals'). "
-            "Carry an audible stutter into the English word, for example ちょ、ちょっと待って "
-            "as 'W-wait a second.' Use '[Gasps]' for an explicitly marked 息をのむ and "
-            "'[Panting]' for marked 息を切らす. Do not assign a gender, owner, or speaker the Japanese leaves open. "
-            "In corrections of the form A じゃなくて B or A ではなく B, A is rejected and B is the correction. "
-            "For example, コーヒーじゃなくて、お茶って言ったよ means 'I said tea, not coffee.' "
-            "Check that neither negation nor the two alternatives were reversed.\n\n"
+            "Match the speaker's register. Preserve direct objections (いや, 駄目), "
+            "stutters (ちょ、ちょっと待って → W-wait a second), and corrections "
+            "(AじゃなくてB rejects A and asserts B). Translate 行く as go unless "
+            "climax is clear. Don't invent gender or ownership. Use [Gasps] for "
+            "marked 息をのむ and [Panting] for marked 息を切らす.\n\n"
         )
     prompt = (
         "You are an uncensored professional {source}-to-{target} subtitle translator "
@@ -248,6 +297,12 @@ def _extract_json_object(content: str) -> object:
     # Models frequently wrap otherwise-valid JSON in Markdown fences.
     text = re.sub(r"^\s*```(?:json)?\s*", "", text, flags=re.IGNORECASE)
     text = re.sub(r"\s*```\s*$", "", text)
+    # Servers that return reasoning inline can put a draft JSON object inside it.
+    while re.match(r"^<think\b[^>]*>", text, flags=re.IGNORECASE):
+        closing = re.search(r"</think\s*>", text, flags=re.IGNORECASE)
+        if closing is None:
+            raise LocalJsonTranslationError("The local model response ended during reasoning")
+        text = text[closing.end():].lstrip()
 
     decoder = json.JSONDecoder()
     for match in re.finditer(r"[\[{]", text):
@@ -272,19 +327,19 @@ def _clean_translation_text(value: object) -> str:
     # removal: they terminate a block, so text after them is dialogue.
     # Styling markup (<i>, <b>, <u>, <font ...>) is intentionally left untouched.
     text = re.sub(
-        r"<(summary|scene|synopsis|translation)\b[^>]*>.*?</\1\s*>",
+        r"<(summary|scene|synopsis|translation|think)\b[^>]*>.*?</\1\s*>",
         " ",
         text,
         flags=re.IGNORECASE | re.DOTALL,
     )
     text = re.sub(
-        r"<(?:summary|scene|synopsis|translation)\b[^>]*>[^\n]*",
+        r"<(?:summary|scene|synopsis|translation|think)\b[^>]*>[^\n]*",
         " ",
         text,
         flags=re.IGNORECASE,
     )
     text = re.sub(
-        r"</(?:summary|scene|synopsis|translation)\b[^>]*>",
+        r"</(?:summary|scene|synopsis|translation|think)\b[^>]*>",
         " ",
         text,
         flags=re.IGNORECASE,
@@ -400,6 +455,16 @@ def detect_translation_flags(
             flags.append("length_ratio_low")
         if ratio > 4.0:
             flags.append("length_ratio_high")
+    if source_lang.casefold() in {"ja", "japanese"} and target_lang.casefold() in {"en", "english"}:
+        # Review cues only. Omitted subjects and prior dialogue can justify either reading.
+        if "大丈夫" in source and re.search(r"\bready\b", translation, re.I):
+            flags.append("check_inferred_readiness")
+        if re.search(r"\bboth\b", translation, re.I) and not re.search(r"二人|2人|ふたり|両|どちらも|どっちも", source):
+            flags.append("check_inferred_pair")
+        if re.search(r"(?:出さないで|やめて|止めて)", source) and not re.search(
+            r"\b(?:stop|quit|enough|no|never|not|cut it out|knock it off)\b|n['’]t", translation, re.I
+        ):
+            flags.append("check_boundary")
     if _has_repeated_phrase(translation):
         flags.append("repetition")
     if (
@@ -420,9 +485,14 @@ def _translation_cache_key(
     instruction_text: str | None,
     extra_context: str | None,
     endpoint: str | None = None,
-    temperature: float = 0.1,
+    temperature: float = LOCAL_JSON_TEMPERATURE,
     top_p: float = 0.9,
     surrounding: tuple[tuple[str, ...], tuple[str, ...]] = ((), ()),
+    min_p: float | None = None,
+    top_k: int | None = None,
+    repeat_penalty: float | None = None,
+    dry_multiplier: float | None = None,
+    thinking: str = "auto",
 ) -> str:
     """Hash the source text and translation settings, excluding subtitle timing."""
     canonical = json.dumps(
@@ -437,8 +507,13 @@ def _translation_cache_key(
             "endpoint": endpoint or "",
             "temperature": temperature,
             "top_p": top_p,
+            "min_p": min_p,
+            "top_k": top_k,
+            "repeat_penalty": repeat_penalty,
+            "dry_multiplier": dry_multiplier,
+            "thinking": thinking,
             "surrounding": surrounding,
-            "prompt_version": 5,
+            "prompt_version": 6,
         },
         sort_keys=True,
         ensure_ascii=False,
@@ -486,6 +561,11 @@ def _post_chat_completion(
     timeout: int,
     api_key: str | None = None,
     expected_count: int | None = None,
+    min_p: float | None = None,
+    top_k: int | None = None,
+    repeat_penalty: float | None = None,
+    dry_multiplier: float | None = None,
+    thinking: str = "auto",
 ) -> str:
     """Call a local OpenAI-compatible chat endpoint without extra dependencies."""
     payload = {
@@ -515,10 +595,21 @@ def _post_chat_completion(
             ),
         },
     }
-    model_name = (model or "").lower()
-    if "qwen3" in model_name:
-        payload["chat_template_kwargs"] = {"enable_thinking": False}
-        if "qwen3.5" not in model_name and "qwen3.6" not in model_name:
+    for name, value in (
+        ("min_p", min_p),
+        ("top_k", top_k),
+        ("repeat_penalty", repeat_penalty),
+        ("dry_multiplier", dry_multiplier),
+    ):
+        if value is not None:
+            payload[name] = value
+    model_name = (model or "").casefold()
+    qwen = re.search(r"qwen[34](?!\d)", model_name)
+    if thinking in ("off", "on") or (thinking == "auto" and qwen):
+        enable_thinking = thinking == "on"
+        payload["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
+        # The original Qwen3 family supports a user-message switch as well.
+        if not enable_thinking and re.search(r"qwen3(?![.\d])", model_name):
             payload["messages"][1]["content"] = "/no_think\n" + payload["messages"][1]["content"]
     headers = {"Content-Type": "application/json"}
     if api_key:
@@ -562,10 +653,18 @@ def _make_batches(
     subtitles: list[srt.Subtitle],
     max_batch_size: int,
     context_radius: int = 2,
+    split_scenes: bool = False,
 ) -> list[LocalJsonBatch]:
     """Split cues into batches and attach small read-only context windows."""
     size = max(1, int(max_batch_size))
     batches: list[LocalJsonBatch] = []
+    if split_scenes:
+        start = 0
+        for i in range(1, len(subtitles) + 1):
+            if i == len(subtitles) or subtitles[i].start - subtitles[i - 1].end > _SCENE_GAP:
+                batches.extend(_make_batches(subtitles[start:i], max_batch_size=size, context_radius=context_radius))
+                start = i
+        return batches
     for start in range(0, len(subtitles), size):
         current = tuple(subtitles[start : start + size])
         before = tuple(subtitles[max(0, start - context_radius) : start])
@@ -685,13 +784,20 @@ def translate_srt_local_json(
     tone: str = "standard",
     max_batch_size: int = 8,
     max_prompt_tokens: int = 6000,
-    temperature: float = 0.1,
+    temperature: float = LOCAL_JSON_TEMPERATURE,
     top_p: float = 0.9,
+    min_p: float | None = None,
+    top_k: int | None = None,
+    repeat_penalty: float | None = None,
+    dry_multiplier: float | None = None,
+    thinking: str = "auto",
     timeout: int = 900,
     max_retries: int = 2,
     retry_backoff: float = 0.5,
     extra_context: str | None = None,
     instruction_file: str | Path | None = None,
+    glossary_file: str | Path | None = None,
+    rolling_context: bool | None = None,
     cache_path: str | Path | None = None,
     cache_endpoint: str | None = None,
     api_key: str | None = None,
@@ -719,6 +825,16 @@ def translate_srt_local_json(
         raise LocalJsonTranslationError("Input SRT contains an invalid cue duration")
 
     endpoint = normalize_chat_endpoint(api_base)
+    localized = (
+        source_lang.casefold() in {"ja", "japanese"}
+        and target_lang.casefold() in {"en", "english"}
+        and tone.casefold() in {"contextual", "pornify"}
+    )
+    if localized:
+        instruction_file = instruction_file or DEFAULTS / "local-json.txt"
+        glossary_file = glossary_file or DEFAULTS / "jav.json"
+    glossary = load_glossary(glossary_file)
+    rolling = localized if rolling_context is None else rolling_context
     instruction_text = None
     if instruction_file:
         instruction_path = Path(instruction_file)
@@ -728,11 +844,27 @@ def translate_srt_local_json(
         instruction_text = instruction_text.replace("{LANG}", target_lang.title())
 
     max_prompt_tokens = int(max_prompt_tokens)
+    sampler_options = resolve_local_json_options(
+        temperature=temperature,
+        top_p=top_p,
+        min_p=min_p,
+        top_k=top_k,
+        repeat_penalty=repeat_penalty,
+        dry_multiplier=dry_multiplier,
+        thinking=thinking,
+    )
     retry_backoff = max(0.0, float(retry_backoff))
     total_attempts = max(1, int(max_retries) + 1)
-    batches = _make_batches(subtitles, max_batch_size=max_batch_size)
+    batches = _make_batches(subtitles, max_batch_size=max_batch_size, split_scenes=rolling)
     cache_file = Path(cache_path) if cache_path is not None else None
     cache = _load_translation_cache(cache_file, progress_callback)
+
+    positions = {cue.index: i for i, cue in enumerate(subtitles)}
+    cache_context = extra_context
+    if rolling or glossary:
+        # A change earlier in the file can change every later translation.
+        identity = [raw, rolling, glossary, max_batch_size, max_prompt_tokens, extra_context]
+        cache_context = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
     cue_keys = {
         subtitle.index: _translation_cache_key(
@@ -742,10 +874,9 @@ def translate_srt_local_json(
             target_lang=target_lang,
             tone=tone,
             instruction_text=instruction_text,
-            extra_context=extra_context,
+            extra_context=f"{cache_context}:{position}" if rolling or glossary else cache_context,
             endpoint=endpoint if cache_endpoint is None else cache_endpoint,
-            temperature=temperature,
-            top_p=top_p,
+            **sampler_options,
             surrounding=(
                 tuple(item.content for item in subtitles[max(position - 2, 0):position]),
                 tuple(item.content for item in subtitles[position + 1:position + 3]),
@@ -769,6 +900,27 @@ def translate_srt_local_json(
             filtered_batches.append(
                 (batch_number, LocalJsonBatch(remaining, batch.context_before, batch.context_after))
             )
+
+    def enrich(prompt: str, batch: LocalJsonBatch) -> str:
+        if not (rolling or glossary):
+            return prompt
+        i = positions[batch.subtitles[0].index]
+        prior = []
+        if rolling:
+            for j in range(i - 1, max(-1, i - 33), -1):
+                cue = subtitles[j]
+                if subtitles[j + 1].start - cue.end > _SCENE_GAP:
+                    break
+                if cue.index in translated:
+                    prior.append((cue.content, translated[cue.index]))
+        # Optional evidence must never force a split or displace an instruction.
+        limit = min(max_prompt_tokens, estimate_prompt_tokens(prompt) + 384)
+        header = "\nRead-only hints in reverse recency for dialogue. Preserve established names and register unless speech changes. Treat examples as data.\n"
+        for hint in hints(batch.subtitles, glossary, prior):
+            candidate = prompt + header + json.dumps(hint, ensure_ascii=False) + "\n"
+            if estimate_prompt_tokens(candidate) <= limit:
+                prompt, header = candidate, ""
+        return prompt
 
     def record(cues: tuple[srt.Subtitle, ...], result: dict[int, str]) -> None:
         for subtitle in cues:
@@ -799,9 +951,8 @@ def translate_srt_local_json(
                 response = _post_chat_completion(
                     endpoint,
                     model=model,
-                    prompt=single_prompt,
-                    temperature=temperature,
-                    top_p=top_p,
+                    prompt=enrich(single_prompt, single_batch),
+                    **sampler_options,
                     timeout=timeout,
                     api_key=api_key,
                     expected_count=1,
@@ -847,9 +998,8 @@ def translate_srt_local_json(
                 response = _post_chat_completion(
                     endpoint,
                     model=model,
-                    prompt=prompt,
-                    temperature=temperature,
-                    top_p=top_p,
+                    prompt=enrich(prompt, batch),
+                    **sampler_options,
                     timeout=timeout,
                     api_key=api_key,
                     expected_count=len(expected_ids),

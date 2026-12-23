@@ -109,6 +109,7 @@ FIDELITY_DEFAULT_SEGMENTER = "firered-vad"
 # applyPipelinePresets and the EnsembleManager start-up state). Keep them in step.
 ENSEMBLE_PASS_DEFAULTS = {
     ("1", "qwen3"): {"speech_segmenter": "firered-vad", "sensitivity": "aggressive"},
+    ("2", "qwen3"): {"speech_segmenter": "ten", "sensitivity": "aggressive"},
     ("2", "anime-whisper"): {"speech_segmenter": "ten", "sensitivity": "aggressive"},
 }
 # Every other pass keeps the sensitivity it had before v1.9.5.

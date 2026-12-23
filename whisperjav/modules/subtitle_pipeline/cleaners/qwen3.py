@@ -45,7 +45,7 @@ class Qwen3TextCleaner:
             )
             config = AssemblyCleanerConfig()
 
-        self._cleaner = AssemblyTextCleaner(config=config, language=language)
+        self._cleaner = AssemblyTextCleaner(config=config, language=language, preserve_qwen_words=True)
         self._last_stats: list[dict] = []
 
     @property

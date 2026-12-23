@@ -854,9 +854,11 @@ def parse_arguments():
     qwen_model_group.add_argument("--qwen-language", type=str, default="Japanese",
                            help="Language for ASR (default: Japanese). Use 'auto' for auto-detect")
     qwen_model_group.add_argument("--qwen-context", type=str, default="",
-                           help="Context string for transcription accuracy (e.g., speaker names, terminology)")
+                           help="Qwen3-ASR context for expected Japanese spellings, names, or terms. "
+                                "Use a short list specific to the recording.")
     qwen_model_group.add_argument("--qwen-context-file", type=str, default=None,
-                           help="Path to text file with glossary/context terms for contextual biasing")
+                           help="UTF-8 file appended to --qwen-context. The text conditions Qwen3-ASR "
+                                "recognition and can affect what it inserts in ambiguous audio.")
 
     # ── Qwen3-ASR: Audio ─────────────────────────────────────────────────
     qwen_audio_group = parser.add_argument_group("Qwen3-ASR: Audio")
@@ -1015,13 +1017,13 @@ def parse_arguments():
                            help=argparse.SUPPRESS)
     qwen_output_group.add_argument("--qwen-drop-nonverbal-lines", dest="qwen_drop_nonverbal_lines",
                            action="store_true", default=True,
-                           help="Drop lone nonverbal subtitle lines "
-                                "(あ。 は。 え。 ん。 つ。 ふ。 ふっ。 切。 and, since v1.9.2, はい。 うん。) "
-                                "in Phase 8 (default: enabled). Only a line that is exactly one of these "
-                                "tokens is dropped. Applies to all Qwen backends (qwen3 / cohere / anime-whisper).")
+                           help="Drop standalone vocalizations and common single-token artifacts "
+                                "from final subtitles, including lone はい。 and うん。 cues "
+                                "(default: enabled for all ChronosJAV generators).")
     qwen_output_group.add_argument("--no-qwen-drop-nonverbal-lines", dest="qwen_drop_nonverbal_lines",
                            action="store_false",
-                           help="Keep standalone reactions and nonverbal vocalizations by disabling both Phase-8 line filters")
+                           help="Disable both final subtitle filters to retain short replies such as "
+                                "はい。/うん。 and standalone breaths, moans, and other reactions.")
     qwen_output_group.add_argument("--qwen-leading-silence", type=int, default=None, metavar="MS",
                            help="Silence in milliseconds placed before every audio window sent to "
                                 "anime-whisper (default: 200, but 0 with the Silero segmenters; 0 turns "

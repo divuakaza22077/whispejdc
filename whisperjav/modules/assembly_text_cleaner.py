@@ -223,9 +223,12 @@ class AssemblyTextCleaner:
         self,
         config: Optional[AssemblyCleanerConfig] = None,
         language: str = "ja",
+        *,
+        preserve_qwen_words: bool = False,
     ):
         self.config = config or AssemblyCleanerConfig()
         self.language = language
+        self.preserve_qwen_words = preserve_qwen_words and (language or "").lower() in {"ja", "jp", "japanese"}
 
         # Build the ordered stage pipeline
         self._stages: List[Tuple[str, Callable]] = self._build_stages()
@@ -536,6 +539,12 @@ class AssemblyTextCleaner:
             # Check exact match (case-insensitive, stripped)
             normalized = stripped.lower()
             if normalized in self._hallucination_set:
+                if self.preserve_qwen_words:
+                    from whisperjav.modules.qwen_passthrough import spare_sentence
+
+                    if spare_sentence(stripped, original):
+                        kept.append(sentence)
+                        continue
                 stats["lines_removed"] += 1
                 stats["modifications"] += 1
                 logger.debug(

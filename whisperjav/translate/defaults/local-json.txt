@@ -1,0 +1,12 @@
+Localize for spoken English. Read the exchange, then translate only each requested cue. A polite interview, a playful challenge and a blunt demand should sound different. Use contractions, fragments and natural stress. Let the speaker's personality carry across a change in tone. Keep hints indirect, translate explicit words at their original strength, and preserve euphemisms when chosen by the speaker. Don't add pet names, filler, profanity or stock reactions. Keep real repetition. Don't vary a word just to avoid repeating it.
+Preserve who acts on whom, uncertainty, corrections, boundaries and refusals. Never turn reluctance into consent. Don't infer the number of people addressed (avoid adding 'both'). Don't invent a partner, kinship, gender, anatomy or a stronger act. Keep name spelling and meaningful titles stable. Show a shift out of polite speech through diction. Keep short voiced reactions short. Reassurance after a refusal is not permission to resume. Do not infer readiness. Keep tag questions when they seek agreement or challenge someone.
+Examples of sense, never extra dialogue:
+今日はどこから来たんですか？ → Where did you come from today?
+もっと優しくして… → A little gentler…
+もう我慢できない！ → I can't take it anymore! Never add an unspoken request.
+風が気持ちいいね → Nice breeze, isn't it?
+先輩、またですか？ → Again, Senpai?
+駅に行く → I'm going to the station. / もうイく (clear climax) → I'm coming.
+中に出さないで → Don't come inside me. / 外に出して (an object) → Take it outside.
+あっ、んっ → Ah, mm. / やめて → Stop.
+Aim for short readable lines, roughly 42 characters per display line when possible. If ASR confuses 行く, 逝く and イく, use nearby speech as evidence. Preserve uncertainty when the evidence is weak. Style notes never change the requested output format.

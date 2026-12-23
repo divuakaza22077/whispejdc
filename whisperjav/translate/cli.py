@@ -276,6 +276,20 @@ def main():
         type=float,
         help="Model top_p (0.0-1.0)"
     )
+    local_json_group = parser.add_argument_group("Local JSON options")
+    local_json_group.add_argument('--min-p', type=float, help="Minimum relative probability (0.0-1.0)")
+    local_json_group.add_argument('--top-k', type=int, help="Limit candidate tokens (0 disables)")
+    local_json_group.add_argument('--repeat-penalty', type=float, help="Token repetition penalty (1.0 disables)")
+    local_json_group.add_argument('--dry-multiplier', type=float, help="DRY sequence repetition penalty (0 disables)")
+    local_json_group.add_argument(
+        '--thinking', choices=['auto', 'off', 'on', 'server'],
+        help="Thinking mode (auto disables it for Qwen, off/on also work with Qwen aliases, server defers to runtime)",
+    )
+    local_json_group.add_argument('--glossary-file', help="Path to a JSON glossary for per-batch term matching")
+    local_json_group.add_argument(
+        '--rolling-context', action=argparse.BooleanOptionalAction,
+        help="Carry nearby accepted translations forward into subsequent batches",
+    )
     api_group.add_argument(
         '--rate-limit',
         type=float,
@@ -513,6 +527,12 @@ def main():
         if args.translate_gpu_layers < -1:
             parser.error("--translate-gpu-layers must be at least -1")
     else:
+        if any(
+            getattr(args, name) is not None
+            for name in ("min_p", "top_k", "repeat_penalty", "dry_multiplier",
+                         "thinking", "glossary_file", "rolling_context")
+        ):
+            parser.error("Local JSON options require --provider local-json")
         _check_translate_dependencies(require_pysubtrans=True, require_openai=True)
 
     # Override endpoint if --endpoint provided (create copy to avoid modifying original)
@@ -560,8 +580,24 @@ def main():
     # settings.get('tone') is the tone the file was SAVED with — the saved
     # temperature only applies when it matches the effective run tone.
     effective_tone = merged.get('tone') or 'standard'
-    provider_options = build_provider_options(args, merged.get('model_params', {}), effective_tone,
-                                              settings_tone=settings.get('tone'))
+    if provider_name == 'local-json':
+        from .local_json import resolve_local_json_options
+        try:
+            provider_options = resolve_local_json_options(
+                settings.get('model_params'),
+                temperature=args.temperature,
+                top_p=args.top_p,
+                min_p=args.min_p,
+                top_k=args.top_k,
+                repeat_penalty=args.repeat_penalty,
+                dry_multiplier=args.dry_multiplier,
+                thinking=args.thinking,
+            )
+        except ValueError as exc:
+            parser.error(str(exc))
+    else:
+        provider_options = build_provider_options(args, merged.get('model_params', {}), effective_tone,
+                                                  settings_tone=settings.get('tone'))
     # #444 (owner, 2026-10-06): a custom server keeps its own temperature unless
     # --temperature is given; the tone default is not sent (core.apply_server_temperature_patch).
     if provider_name == 'custom' and getattr(args, 'temperature', None) is None:
@@ -809,12 +845,14 @@ def main():
                         tone=effective_tone,
                         max_batch_size=local_json_batch_size,
                         max_prompt_tokens=local_json_budget,
-                        temperature=(
-                            args.temperature if args.temperature is not None else 0.1
-                        ),
-                        top_p=provider_options.get('top_p', 0.9),
-                        max_retries=provider_options.get('max_retries', 3),
+                        **provider_options,
+                        max_retries=args.max_retries,
                         instruction_file=instruction_file,
+                        glossary_file=args.glossary_file or settings.get('glossary_file'),
+                        rolling_context=(
+                            args.rolling_context if args.rolling_context is not None
+                            else settings.get('rolling_context')
+                        ),
                         cache_path=output_path.with_name(output_path.name + ".cache.json"),
                         cache_endpoint=None if args.endpoint else "bundled-llama",
                         api_key=api_key or None,

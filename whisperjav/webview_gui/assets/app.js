@@ -1346,9 +1346,8 @@ const EnsembleManager = {
         },
         pass2: {
             enabled: false,
-            // v1.9.5 (owner, 2026-10-12): pass 2 is Anime-Whisper / aggressive / semantic /
-            // none / TEN VAD, and stays off until the user ticks it.
-            pipeline: 'anime-whisper',
+            // Optional second Qwen pass uses TEN to recover different speech boundaries.
+            pipeline: 'qwen',
             sensitivity: 'aggressive',
             sceneDetector: 'semantic',
             speechEnhancer: 'none',
@@ -1356,13 +1355,13 @@ const EnsembleManager = {
             vadVersion: '4.0',  // v1.9.2: which Silero build the BUILT-IN VAD runs (balanced only).
                                 // Keep in step with defaultVadVersion below and with
                                 // DEFAULT_VAD_VERSION in modules/silero_vad_adapter.py.
-            model: 'litagin/anime-whisper',
+            model: 'Qwen/Qwen3-ASR-1.7B',
             customized: false,
             params: null,
             presetName: null,  // Name of loaded preset, or null if none
             isTransformers: false,
-            isQwen: true,  // Default pipeline is Anime-Whisper (ChronosJAV umbrella)
-            isAnimeWhisper: true,
+            isQwen: true,
+            isAnimeWhisper: false,
             isCohere: false,  // v1.8.14: Cohere-Transcribe preview (gated HF model)
             isCrispasr: false,  // Track if using CrispASR external provider (v1.9.0)
             isXxl: false,  // Track if using BYOP Faster Whisper XXL
@@ -1939,11 +1938,11 @@ const EnsembleManager = {
             this.state[passKey].sensitivity = 'balanced';
             this.state[passKey].framer = 'vad-grouped';
         } else if (pipelineType === 'qwen') {
-            // v1.9.0: qwen on pass 2 pairs with TEN VAD at balanced.
+            // v1.9.0: Qwen on pass 2 uses TEN VAD.
             // v1.9.5 (owner, 2026-10-12): pass 1 qwen is FireRedVAD at aggressive
             // (ENSEMBLE_PASS_DEFAULTS, config/segmenter_presets.py).
             const qwenSegmenter = passKey === 'pass2' ? 'ten' : 'firered-vad';
-            const qwenSensitivity = passKey === 'pass2' ? 'balanced' : 'aggressive';
+            const qwenSensitivity = 'aggressive';
             sceneSelect.value = 'semantic';
             segmenterSelect.value = qwenSegmenter;
             sensitivitySelect.value = qwenSensitivity;

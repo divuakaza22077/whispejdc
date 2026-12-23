@@ -121,9 +121,11 @@ installer/generated/
 installer/*.whl
 installer/build_log_*.txt
 
-# Reference scripts (local development only, except translate_docs.py)
-scripts/
-!scripts/translate_docs.py
+# Keep local reference scripts private except the published tools.
+/scripts/*
+!/scripts/translate_docs.py
+!/scripts/local-qwen/
+!/scripts/local-qwen/*
 
 # Analysis output files
 *_ANALYSIS_REPORT.md

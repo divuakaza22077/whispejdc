@@ -18,6 +18,46 @@ A subtitle generator for Japanese Adult Videos. Free, runs on your own machine, 
 
 ---
 
+## Local Qwen workflow · December 23, 2026
+
+This fork uses **Qwen3-ASR for Japanese transcription** and a local **Qwen4 llama-server for English subtitles**. It includes selected fixes from [WhisperJAV 1.10.04](https://github.com/meizhong986/WhisperJAV/commit/18d29a5c5a0bd01391ac41a3aaa1e48c47f9798c) on top of the 1.9.5 snapshot.
+
+### Run from the repository root
+
+The [Linux setup and run guide](scripts/local-qwen/README.md) lists the required Python environment, model paths and native server flags. For an existing installation, replace the video path below. Finish transcription before starting the server on an 8 GB GPU.
+
+```bash
+./scripts/local-qwen/asr.sh "$HOME/Videos/movie.mp4"
+./scripts/local-qwen/serve.sh heretic
+```
+
+Leave the server running. In another terminal at the repository root, wait for the health check to return `{"status":"ok"}` before translating.
+
+```bash
+curl -fsS http://127.0.0.1:18089/health
+./scripts/local-qwen/translate.sh "$HOME/Videos/movie.ja.whisperjav.srt" "$HOME/Videos/movie.en.srt" heretic
+```
+
+Already have a Japanese SRT? Skip transcription and use its path in the translation command. Stop the server with Ctrl+C when finished.
+
+### Completed on December 23
+
+- Added [optional two-pass transcription](scripts/local-qwen/asr-recall.sh). Base Qwen with FireRedVAD takes priority. A Japanese Qwen fine-tune with TEN VAD fills gaps between cues. Both GUI passes now default to Qwen, with pass 2 disabled until selected.
+- Preserved short replies in the launchers and GUI, added Japanese word protection during cleanup and checked tied output weights when loading Qwen fine-tunes. See the [upstream adaptations](scripts/local-qwen/UPSTREAM.md).
+- Added a [spoken English prompt](whisperjav/translate/defaults/local-json.txt), [matched glossary](whisperjav/translate/defaults/jav.json), recent dialogue context, thinking controls and configurable sampling to local JSON translation.
+- Tested both local Qwen4 variants. The final Heretic run retained all 18 cue IDs and timings in the [sample SRT](scripts/local-qwen/mixed.srt). See the [benchmark notes and A/B instructions](scripts/local-qwen/REPORT.md).
+
+### Next work
+
+- [ ] Measure missed dialogue, invented words and timing errors on manually transcribed live-action clips. Compare single and dual Qwen passes on the same audio.
+- [ ] Test VAD padding, segment duration and ASR repetition penalties independently. Check how often keeping short replies also retains noise.
+- [ ] Blind-review translation on at least 100 unseen cues across multiple titles. Compare names, negation, register, reading speed and refusal errors.
+- [ ] Benchmark a bilingual dense model and higher-precision quants on the same 8 GB GPU before changing the recommended model.
+
+The sections below retain the upstream feature and release history. For local defaults, use the run guide above.
+
+---
+
 ## The idea
 
 Speech recognition models like Whisper are trained on clean, curated speech. JAV audio is the opposite of that, and the mismatch breaks them in specific, well-understood ways:
@@ -72,7 +112,7 @@ detail: [**release notes**](docs/release_notes_v1.9.5_for_users.md).
   removed before the reply is read (#455, PR #443).
 - **DeepSeek:** the default model is now `deepseek-flash`. DeepSeek still accepts the old name,
   `deepseek-v4-flash` (PR #457).
-- **Ensemble defaults:** pass 1 is Qwen3-ASR + FireRedVAD and pass 2 is Anime-Whisper + TEN VAD, both
+- **Upstream ensemble defaults:** pass 1 is Qwen3-ASR + FireRedVAD and pass 2 is Anime-Whisper + TEN VAD, both
   Aggressive. Pass 2 stays off until you tick it. Saved settings are kept.
 - **Colab:** the notebook no longer replaces Colab's PyTorch. It adds the CUDA 12 libraries that
   faster-whisper needs (#456, #447).
@@ -251,12 +291,10 @@ The same decoupled design is why new models can be added without rebuilding the 
 
 Different pipelines miss different lines. Ensemble mode runs your file through two pipelines and merges the results.
 
-**The v1.9.5 default pairing:** pass 1 = **Qwen3-ASR** with FireRedVAD, pass 2 = **anime-whisper** with TEN VAD, both on Aggressive — two different recognizers *and* two different VADs, so their blind spots don't overlap. In the GUI, pass 2 runs once you tick it.
+**This fork's GUI defaults** use Qwen3-ASR 1.7B with FireRedVAD on pass 1 and TEN VAD on the optional second pass. Both use aggressive sensitivity. Saved presets can override these choices. The script below selects the JA Anime-Galgame Qwen fine-tune for pass 2. It only adds nonoverlapping cues, so it cannot repair words missing inside an existing cue.
 
 ```bash
-whisperjav video.mp4 --ensemble \
-    --pass1-pipeline qwen --pass2-pipeline balanced \
-    --merge-strategy pass1_primary
+./scripts/local-qwen/asr-recall.sh "$HOME/Videos/movie.mp4"
 ```
 
 - **Merge strategies:** `pass1_primary` / `pass2_primary` (one pass leads, the other fills gaps), `smart_merge`, `full_merge`, `pass1_overlap` / `pass2_overlap`, `longest`
@@ -358,7 +396,8 @@ A few known-good recipes:
 
 | Goal | Pass 1 | Pass 2 | Merge |
 |---|---|---|---|
-| The v1.9.5 default | Qwen3-ASR · semantic · FireRedVAD · aggressive | anime-whisper · semantic · TEN · aggressive | `pass1_primary` |
+| This fork’s GUI pairing | Qwen3-ASR · semantic · FireRedVAD · aggressive | Qwen3-ASR · semantic · TEN · aggressive | `pass1_primary` |
+| Upstream v1.9.5 | Qwen3-ASR · semantic · FireRedVAD · aggressive | anime-whisper · semantic · TEN · aggressive | `pass1_primary` |
 | Classic + modern | balanced · large-v2 | qwen (or the Anime-Galgame finetune) | `pass1_primary` |
 | Quiet/ASMR recall | fidelity · aggressive | anime-whisper · aggressive | `longest` |
 | Second opinion on the model only | your usual recipe | same recipe, different ASR model | `pass1_primary` |

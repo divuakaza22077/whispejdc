@@ -71,6 +71,7 @@ def _install_recording_chat(monkeypatch, responder=None) -> list[dict]:
         timeout,
         api_key=None,
         expected_count=None,
+        **options,
     ):
         items = _requested_items(prompt)
         calls.append(
@@ -84,6 +85,7 @@ def _install_recording_chat(monkeypatch, responder=None) -> list[dict]:
                 "api_key": api_key,
                 "expected_count": expected_count,
                 "ids": [item["id"] for item in items],
+                **options,
             }
         )
         if responder is not None:
@@ -579,10 +581,15 @@ def test_cache_key_is_canonical_sha1_and_excludes_cue_identity():
             "instruction_text": "Use direct wording.",
             "extra_context": "A project title.",
             "endpoint": "",
-            "temperature": 0.1,
+            "temperature": 0.35,
             "top_p": 0.9,
+            "min_p": None,
+            "top_k": None,
+            "repeat_penalty": None,
+            "dry_multiplier": None,
+            "thinking": "auto",
             "surrounding": ((), ()),
-            "prompt_version": 5,
+            "prompt_version": 6,
         },
         sort_keys=True,
         ensure_ascii=False,
@@ -996,3 +1003,205 @@ def test_service_forwards_derived_budget_and_cache_path(monkeypatch, tmp_path: P
     expected_cache = destination.with_name(destination.name + ".cache.json")
     assert captured["cache_path"] == expected_cache
     assert str(expected_cache) in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "model,thinking,enabled,legacy_hint",
+    [
+        ("Qwen4-35B-A3B", "auto", False, False),
+        ("Qwen3.5-4B", "auto", False, False),
+        ("custom-alias", "off", False, False),
+        ("custom-alias", "on", True, False),
+        ("qwen3-8b", "server", None, False),
+    ],
+)
+def test_thinking_mode_and_sampler_payload(monkeypatch, model, thinking, enabled, legacy_hint):
+    requests = []
+
+    def fake_urlopen(request, timeout):
+        requests.append(json.loads(request.data))
+        return _Response(_chat_response())
+
+    monkeypatch.setattr(local_json.urllib.request, "urlopen", fake_urlopen)
+    local_json._post_chat_completion(
+        "http://127.0.0.1:1234/v1/chat/completions",
+        model=model,
+        prompt="Translate.",
+        timeout=10,
+        **local_json.resolve_local_json_options(
+            thinking=thinking, min_p=0, top_k=0, repeat_penalty=1.05, dry_multiplier=0.1,
+        ),
+    )
+    payload = requests[0]
+    assert payload["messages"][1]["content"].startswith("/no_think\n") is legacy_hint
+    if enabled is None:
+        assert "chat_template_kwargs" not in payload
+    else:
+        assert payload["chat_template_kwargs"] == {"enable_thinking": enabled}
+    assert payload["temperature"] == 0.35
+    assert payload["min_p"] == 0
+    assert payload["top_k"] == 0
+    assert payload["repeat_penalty"] == 1.05
+    assert payload["dry_multiplier"] == 0.1
+
+
+def test_inline_reasoning_is_discarded_before_and_inside_json():
+    response = (
+        '<think>{"translations":[{"id":1,"text":"Draft"}]}</think>'
+        '{"translations":[{"id":1,"text":"<think>Check wording</think>Final"}]}'
+    )
+    assert local_json.parse_batch_response(response, [1]) == {1: "Final"}
+    with pytest.raises(local_json.LocalJsonTranslationError, match="ended during reasoning"):
+        local_json.parse_batch_response(
+            '<think>{"translations":[{"id":1,"text":"Draft"}]}', [1],
+        )
+
+
+@pytest.mark.parametrize("name", ["temperature", "top_p", "min_p", "top_k", "repeat_penalty",
+                                  "dry_multiplier", "thinking"])
+def test_sampler_rejects_invalid_setting(name):
+    with pytest.raises(ValueError, match=name.replace("_", "-")):
+        local_json.resolve_local_json_options({name: "invalid"})
+
+
+@pytest.mark.parametrize(
+    "option,value",
+    [
+        ("temperature", 0.25),
+        ("top_p", 0.8),
+        ("min_p", 0.05),
+        ("top_k", 25),
+        ("repeat_penalty", 1.08),
+        ("dry_multiplier", 0.1),
+        ("thinking", "off"),
+    ],
+)
+def test_cache_invalidates_on_sampler_change(monkeypatch, tmp_path, option, value):
+    source = tmp_path / "source.srt"
+    output = tmp_path / "out.srt"
+    _write_source(source, ["こんにちは"])
+    calls = _install_recording_chat(monkeypatch)
+    common = {
+        "api_base": "http://127.0.0.1:1234/v1",
+        "cache_path": tmp_path / "cache.json",
+        "model": "custom-alias",
+    }
+    local_json.translate_srt_local_json(source, output, **common)
+    local_json.translate_srt_local_json(source, output, **common, **{option: value})
+    local_json.translate_srt_local_json(source, output, **common, **{option: value})
+    assert len(calls) == 2
+    assert calls[-1][option] == value
+
+
+@pytest.mark.parametrize("entry_point", ["cli", "service"])
+def test_local_json_configuration_precedence(monkeypatch, tmp_path, entry_point):
+    import sys
+
+    from whisperjav.translate import cli, service
+
+    source = tmp_path / "in.srt"
+    destination = tmp_path / "out.srt"
+    glossary = tmp_path / "glossary.json"
+    _write_source(source, ["こんにちは"])
+    settings = {
+        "model_params": {"temperature": 0.22, "min_p": 0.05, "top_k": 50, "thinking": "server"},
+        "rolling_context": True,
+    }
+    monkeypatch.setattr(cli, "load_settings", lambda: settings)
+    monkeypatch.setattr(service, "load_settings", lambda: settings)
+    captured = {}
+
+    def fake_provider(input_path, output_path, **kwargs):
+        captured.update(kwargs)
+        return output_path
+
+    monkeypatch.setattr(local_json, "translate_srt_local_json", fake_provider)
+    endpoint = "http://127.0.0.1:1234/v1"
+    if entry_point == "cli":
+        monkeypatch.setattr(
+            sys, "argv",
+            [
+                "whisperjav-translate", "-i", str(source), "-o", str(destination),
+                "--provider", "local-json", "--endpoint", endpoint, "--model", "custom-alias",
+                "--top-k", "0", "--repeat-penalty", "1.03", "--dry-multiplier", "0.1",
+                "--thinking", "off", "--glossary-file", str(glossary), "--no-rolling-context",
+            ],
+        )
+        cli.main()
+    else:
+        service.translate_with_config(
+            str(source), provider="local-json", endpoint=endpoint, model="custom-alias",
+            output_path=str(destination), top_k=0, repeat_penalty=1.03, dry_multiplier=0.1,
+            thinking="off", glossary_file=str(glossary), rolling_context=False,
+        )
+    assert captured["temperature"] == 0.22
+    assert captured["min_p"] == 0.05
+    assert captured["top_k"] == 0
+    assert captured["repeat_penalty"] == 1.03
+    assert captured["dry_multiplier"] == 0.1
+    assert captured["thinking"] == "off"
+    assert captured["glossary_file"] == str(glossary)
+    assert captured["rolling_context"] is False
+
+
+def test_glossary_and_history_follow_batches_and_cache(monkeypatch, tmp_path):
+    src = tmp_path / "source.srt"
+    _write_source(src, ["佐藤先輩", "あ", "奥さん"])
+    glossary = tmp_path / "terms.json"
+    glossary.write_text('{"奥|中": "short", "奥さん": "wife", "義父": "father"}')
+    calls = _install_recording_chat(monkeypatch)
+    options = {
+        "api_base": "http://localhost/v1", "model": "test", "tone": "contextual",
+        "max_batch_size": 1, "glossary_file": glossary, "cache_path": tmp_path / "cache",
+    }
+    local_json.translate_srt_local_json(src, tmp_path / "out", **options)
+    assert "sense_if_supported" not in calls[0]["prompt"]
+    assert '"sense_if_supported": "wife"' in calls[2]["prompt"]
+    assert '"sense_if_supported": "short"' not in calls[2]["prompt"]
+    assert '"previous_source": "佐藤先輩"' in calls[2]["prompt"]
+    local_json.translate_srt_local_json(src, tmp_path / "out", **options)
+    assert len(calls) == 3
+    glossary.write_text('{"奥さん": "ma’am"}')
+    local_json.translate_srt_local_json(src, tmp_path / "out", **options)
+    assert "ma’am" in calls[-1]["prompt"] and len(calls) == 6
+
+
+def test_scene_boundary_and_project_override(monkeypatch, tmp_path):
+    src = tmp_path / "source.srt"
+    cues = _write_source(src, ["佐藤", "こんにちは"])
+    cues[1].start += timedelta(seconds=13)
+    cues[1].end += timedelta(seconds=13)
+    src.write_text(srt.compose(cues))
+    rules = tmp_path / "project.txt"
+    rules.write_text("Custom {LANG} rules")
+    calls = _install_recording_chat(monkeypatch)
+    local_json.translate_srt_local_json(src, tmp_path / "out", api_base="http://localhost/v1",
+                                       model="test", tone="contextual", instruction_file=rules)
+    assert len(calls) == 2
+    prompt = calls[1]["prompt"]
+    assert "Custom English rules" in prompt and "Localize for spoken English" not in prompt
+    assert "佐藤" not in prompt and "previous_translation" not in prompt
+
+
+def test_optional_glossary_cannot_exceed_budget(monkeypatch, tmp_path):
+    src = tmp_path / "source.srt"
+    _write_source(src, ["駅"])
+    glossary = tmp_path / "terms.json"
+    glossary.write_text(json.dumps({"駅": "x" * 5000}))
+    calls = _install_recording_chat(monkeypatch)
+    local_json.translate_srt_local_json(src, tmp_path / "out", api_base="http://localhost/v1",
+                                       model="test", glossary_file=glossary, max_prompt_tokens=1200)
+    assert "sense_if_supported" not in calls[0]["prompt"]
+    assert _prompt_token_count(calls[0]["prompt"]) <= 1200
+
+
+@pytest.mark.parametrize(("source", "target", "expected"), [
+    ("大丈夫です", "I'm ready.", "check_inferred_readiness"),
+    ("どちらから？", "Where are you both from?", "check_inferred_pair"),
+    ("やめて", "Go ahead.", "check_boundary"),
+    ("中に出さないで", "Don't come inside.", None),
+    ("二人とも", "Both of you.", None),
+])
+def test_review_inferences(source, target, expected):
+    flags = local_json.detect_translation_flags(source, target, source_lang="ja", target_lang="en")
+    assert [flag for flag in flags if flag.startswith("check_")] == ([expected] if expected else [])

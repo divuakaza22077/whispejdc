@@ -380,6 +380,7 @@ whisperjav = [
     "config/v4/**/*.md",
     "config/components/**/*.py",
     "translate/defaults/*.txt",
+    "translate/defaults/*.json",
     "webview_gui/assets/*.html",
     "webview_gui/assets/*.css",
     "webview_gui/assets/*.js",

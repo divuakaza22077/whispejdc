@@ -96,7 +96,7 @@ def test_translate_srt_local_json_preserves_original_timing(monkeypatch, tmp_pat
     instruction = tmp_path / "instructions.txt"
     instruction.write_text("Use direct adult vocabulary.", encoding="utf-8")
 
-    def fake_chat(endpoint, *, model, prompt, temperature, top_p, timeout, api_key=None, expected_count=None):
+    def fake_chat(endpoint, *, model, prompt, temperature, top_p, timeout, api_key=None, expected_count=None, **options):
         assert endpoint.endswith("/v1/chat/completions")
         assert "explicit sexual language" in prompt
         assert "Use direct adult vocabulary." in prompt
@@ -214,7 +214,7 @@ def test_noncontiguous_cue_ids_and_timestamps_are_preserved(monkeypatch, tmp_pat
         encoding="utf-8",
     )
 
-    def fake_chat(endpoint, *, model, prompt, temperature, top_p, timeout, api_key=None, expected_count=None):
+    def fake_chat(endpoint, *, model, prompt, temperature, top_p, timeout, api_key=None, expected_count=None, **options):
         return '{"translations":[{"id":10,"text":"This is explicit dialogue."},{"id":20,"text":"It continues."}]}'
 
     monkeypatch.setattr(local_json, "_post_chat_completion", fake_chat)
@@ -243,7 +243,7 @@ def test_written_srt_contains_no_parser_markers(monkeypatch, tmp_path: Path):
         encoding="utf-8",
     )
 
-    def fake_chat(endpoint, *, model, prompt, temperature, top_p, timeout, api_key=None, expected_count=None):
+    def fake_chat(endpoint, *, model, prompt, temperature, top_p, timeout, api_key=None, expected_count=None, **options):
         return json.dumps(
             {
                 "translations": [

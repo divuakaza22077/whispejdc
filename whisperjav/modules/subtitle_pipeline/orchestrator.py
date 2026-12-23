@@ -574,6 +574,7 @@ class DecoupledSubtitlePipeline:
                                     audio_path=gen_audio_paths[i],
                                     language=self.language,
                                     context=self.context if self.context else None,
+                                    audio_durations=[frames[gen_idx].duration],
                                 )
                                 raw_texts[gen_idx] = result.text
                             except Exception:

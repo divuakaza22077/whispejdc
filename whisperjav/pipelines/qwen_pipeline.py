@@ -422,7 +422,7 @@ class QwenPipeline(BasePipeline):
             parts.append(context)
         if context_file:
             try:
-                file_content = Path(context_file).read_text(encoding="utf-8").strip()
+                file_content = Path(context_file).read_text(encoding="utf-8-sig").strip()
                 if file_content:
                     parts.append(file_content)
                     logger.info(f"Loaded context from file: {context_file} ({len(file_content)} chars)")

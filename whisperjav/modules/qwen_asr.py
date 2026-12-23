@@ -27,7 +27,50 @@ import torch
 import stable_whisper
 
 from whisperjav.utils.logger import logger
+from whisperjav.modules.qwen_errors import PREFIX as UNUSABLE_PREFIX, QwenModelUnusable
 from whisperjav.modules.japanese_postprocessor import JapanesePostProcessor
+
+
+# Adapted from meizhong986/WhisperJAV 18d29a5, issue #494.
+# The output layer and the input embeddings of a Qwen3-ASR model, as its model file names them (R-QFT, #494).
+OUTPUT_LAYER = "thinker.lm_head.weight"
+INPUT_EMBEDDINGS = "thinker.model.embed_tokens.weight"
+
+
+def _checkpoint_tensor_names(model_id: str) -> Optional[set]:
+    """The tensor names stored in the model's files, read from their safetensors headers only.
+
+    ``model_id`` is a local folder or a Hugging Face model ID already in this computer's cache (the model has just
+    been loaded from it). ``None`` when the names cannot be read here: no safetensors files, or not in the cache.
+    """
+    root = Path(model_id)
+    if not root.is_dir():
+        try:
+            from huggingface_hub import try_to_load_from_cache
+            config_file = try_to_load_from_cache(model_id, "config.json")
+        except Exception as e:  # noqa: BLE001 -- unknown here means "do as before"
+            logger.debug("Could not find the files of %s in the cache: %s", model_id, e)
+            return None
+        if not isinstance(config_file, str):
+            return None
+        root = Path(config_file).parent
+    try:
+        index = root / "model.safetensors.index.json"
+        if index.is_file():
+            return set(json.loads(index.read_text(encoding="utf-8")).get("weight_map", {}))
+        files = sorted(root.glob("*.safetensors"))
+        if not files:
+            return None
+        from safetensors import safe_open
+        names = set()
+        for f in files:
+            with safe_open(str(f), framework="pt") as handle:
+                names.update(handle.keys())
+        return names
+    except Exception as e:  # noqa: BLE001 -- unknown here means "do as before"
+        logger.debug("Could not read the tensor names of %s: %s", model_id, e)
+        return None
+
 
 
 def _as_audiolike(entry):
@@ -410,9 +453,6 @@ class QwenASR:
         warning instead of crashing. The penalty is a quality improvement, not
         a correctness requirement.
         """
-        if self.repetition_penalty == 1.0:
-            return  # 1.0 = no penalty, nothing to set
-
         try:
             gen_config = self.model.model.thinker.generation_config
             gen_config.repetition_penalty = self.repetition_penalty
@@ -426,6 +466,49 @@ class QwenASR:
                 "may have changed: %s. Generation will proceed without penalty.",
                 e,
             )
+
+    def _ensure_output_layer(self) -> None:
+        """Repair only checkpoints known to omit the tied output matrix.
+
+        Preserve the installed Transformers loader's decision for unknown files.
+        Never overwrite a checkpoint's own trained output projection.
+        """
+        names = _checkpoint_tensor_names(self.model_id)
+        if names is None or OUTPUT_LAYER in names:
+            return
+        try:
+            thinker = self.model.model.thinker
+            head = thinker.lm_head.weight
+            embeddings = thinker.get_input_embeddings().weight
+            text_config = getattr(thinker.config, "text_config", None)
+            tied = bool(getattr(text_config, "tie_word_embeddings", False))
+        except AttributeError as e:
+            self._stop(f"{UNUSABLE_PREFIX}{self.model_id} could not be checked: WhisperJAV could not reach its "
+                       f"output layer ({e}). This is a fault in WhisperJAV, not in the model; please report it.")
+        same_shape = tuple(head.shape) == tuple(embeddings.shape)
+        in_memory = not (head.is_meta or embeddings.is_meta)
+        if INPUT_EMBEDDINGS not in names:
+            self._stop(self._unusable_text("its file has no input embeddings to make one from"))
+        if not tied:
+            self._stop(self._unusable_text("its settings say the output layer is not the same as the input embeddings"))
+        if not same_shape:
+            self._stop(self._unusable_text(
+                f"its input embeddings ({tuple(embeddings.shape)}) do not fit the output layer ({tuple(head.shape)})"))
+        if not in_memory:
+            self._stop(self._unusable_text("its input embeddings are not in memory"))
+        with torch.no_grad():
+            head.copy_(embeddings)
+        logger.info("  Output layer: not in the model file; made from the model's input embeddings")
+
+    def _unusable_text(self, reason: str) -> str:
+        """The plain message of a model that stops the run (owner W491 2)."""
+        return (f"{UNUSABLE_PREFIX}{self.model_id} cannot be used. Its model file has no output layer and {reason}, "
+                f"so its text would be nonsense. Choose another Qwen3-ASR model, for example Qwen/Qwen3-ASR-1.7B.")
+
+    def _stop(self, text: str) -> None:
+        """Free the model just loaded, then stop the run with ``text`` (owner W491 2)."""
+        self.unload_model()
+        raise QwenModelUnusable(text)
 
     def _compute_dynamic_token_limit(self, audio_duration_sec: float) -> int:
         """
@@ -634,6 +717,7 @@ class QwenASR:
             )
 
             # Apply generation safety controls (v1.8.9+)
+            self._ensure_output_layer()
             self._apply_generation_config()
 
         except ImportError as e:
@@ -1153,6 +1237,7 @@ class QwenASR:
             logger.info(f"  Loaded (text-only) in {load_time:.1f}s")
 
             # Apply generation safety controls (v1.8.9+)
+            self._ensure_output_layer()
             self._apply_generation_config()
 
         except ImportError as e:
@@ -1230,8 +1315,9 @@ class QwenASR:
 
         Args:
             audio_paths: List of paths to audio files (one per scene)
-            contexts: Optional per-scene context strings. If None, empty
-                      context is used for all scenes.
+            contexts: Optional per-scene context strings. If None, use the
+                      constructor's context for every scene. An explicit
+                      empty string disables context for that scene.
             language: Language code (e.g., 'ja') or None for auto-detect.
                       Applied to all scenes uniformly.
             audio_durations: Optional per-scene audio durations in seconds.
@@ -1256,7 +1342,7 @@ class QwenASR:
 
         # Build context list (per-scene or broadcast)
         if contexts is None:
-            ctx_list = [""] * n
+            ctx_list = [self.context] * n
         else:
             if len(contexts) != n:
                 raise ValueError(

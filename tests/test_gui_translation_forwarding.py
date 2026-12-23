@@ -822,3 +822,19 @@ def test_dump_rejects_non_object_qwen_parameters(tmp_path):
     assert completed.returncode != 0
     assert "--pass1-qwen-params must be a JSON object" in completed.stdout + completed.stderr
     assert not dump_path.exists()
+
+
+@pytest.mark.parametrize("filter_override", [None, True, False])
+def test_two_qwen_passes_preserve_short_replies_by_default(filter_override):
+    config = {"inputs": ["input.mp4"]}
+    for key in ("pass1", "pass2"):
+        config[key] = {
+            "enabled": True, "pipeline": "qwen", "isQwen": True,
+            "model": "Qwen/Qwen3-ASR-1.7B", "customized": filter_override is not None,
+            "params": {"drop_nonverbal_lines": filter_override},
+        }
+    argv = build_args(config)
+    for key in ("pass1", "pass2"):
+        packed = json.loads(argv[argv.index(f"--{key}-qwen-params") + 1])
+        assert packed["drop_nonverbal_lines"] is bool(filter_override)
+        assert packed.get("generator_backend", "qwen3") == "qwen3"

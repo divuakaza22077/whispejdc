@@ -152,7 +152,7 @@ class Qwen3TextGenerator:
         results = self.generate_batch(
             audio_paths=[audio_path],
             language=language,
-            contexts=[context] if context else None,
+            contexts=[context] if context is not None else None,
             **kwargs,
         )
         return results[0]
